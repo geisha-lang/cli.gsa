@@ -2,7 +2,7 @@
 // Zero external C dependencies; portable across native, wasm32, and JS targets.
 
 use std.option.{Option, Some, None}
-use std.result.{Result, Ok, Err}
+use std.result.{Result, Ok, Err, isOk}
 use std.list.{listLen, listIsEmpty, listRev, listAppend}
 use std.vec.{Vec, vecNew, vecPush, vecLen, vecGetOr, vecToList}
 use std.map.{StrMap, strMapNew, strMapGet, strMapInsert}
@@ -87,12 +87,13 @@ pub data Command {
 pub type App = Command
 
 /// Parsed command-line arguments, flags, options, and matched subcommand.
+/// Fully immutable and `Send`-safe for sharing across concurrent tasks (`std.task`).
 pub data Matches {
     MkMatches {
         matchCmd: String,
-        matchFlags: StrMap Int,
-        matchValues: StrMap (List Value),
-        matchRaws: StrMap (List String),
+        matchFlags: List (String, Int),
+        matchValues: List (String, List Value),
+        matchRaws: List (String, List String),
         matchSub: Option (String, Matches),
     },
 }
@@ -313,6 +314,15 @@ pub def withSubcommand(cmd: Command, sub: Command): Command =
 // Declarative Builders — FlagSpec, OptSpec, ArgSpec
 // ============================================================================
 
+def normalizeShort(short: String): Option String = {
+    let stripped = if (strStartsWith(short, "-")) strSlice(short, 1, strLen(short)) else short;
+    if (strIsEmpty(stripped) || strByteAt(stripped, 0) == 45) {
+        None
+    } else {
+        Some(strSlice(stripped, 0, 1))
+    }
+}
+
 /// Create a boolean flag specification (`--<name>`).
 pub def flag(name: String): FlagSpec =
     MkFlagSpec {
@@ -321,11 +331,11 @@ pub def flag(name: String): FlagSpec =
         flagHelp: "",
     }
 
-/// Assign a single-character short alias (`-f`) to a `FlagSpec`.
+/// Assign a single-character short alias (`"f"` or `"-f"`) to a `FlagSpec`.
 pub def flagShort(spec: FlagSpec, short: String): FlagSpec =
     MkFlagSpec {
         flagName: spec.flagName,
-        flagShort: if (strIsEmpty(short)) None else Some(strSlice(short, 0, 1)),
+        flagShort: normalizeShort(short),
         flagHelp: spec.flagHelp,
     }
 
@@ -375,11 +385,11 @@ pub def optKind(spec: OptSpec, kind: ValueKind): OptSpec =
         optHelp: spec.optHelp,
     }
 
-/// Assign a single-character short alias (`-o`) to an `OptSpec`.
+/// Assign a single-character short alias (`"o"` or `"-o"`) to an `OptSpec`.
 pub def optShort(spec: OptSpec, short: String): OptSpec =
     MkOptSpec {
         optName: spec.optName,
-        optShort: if (strIsEmpty(short)) None else Some(strSlice(short, 0, 1)),
+        optShort: normalizeShort(short),
         optKind: spec.optKind,
         optValueName: spec.optValueName,
         optDefault: spec.optDefault,
@@ -598,29 +608,32 @@ def editDistance(a0: String, b0: String): Int = {
     }
 }
 
-def findClosest(query: String, candidates: List String, prefix: String): Option String = {
-    let bestName = cellNew("");
-    let bestDist = cellNew(999999);
-    let cur = cellNew(candidates);
-    let qLower = toLowerAscii(query);
-    while (!listIsEmpty(cellGet(cur))) {
-        match cellGet(cur) {
-            Nil -> (),
-            Cons(cand, rest) -> {
-                cellSet(cur, rest);
-                let d = editDistance(query, cand);
-                let maxD = if (strLen(cand) <= 3 && strLen(query) <= 3) 1 else 2;
-                let isPrefix = strLen(qLower) >= 2 && strStartsWith(toLowerAscii(cand), qLower);
-                let effD = if (isPrefix && d > 1) 1 else d;
-                if (effD <= maxD && effD < cellGet(bestDist)) {
-                    cellSet(bestDist, effD);
-                    cellSet(bestName, cand)
-                } else ()
-            },
-        }
-    };
-    if (cellGet(bestDist) < 999999) Some(prefix + cellGet(bestName)) else None
-}
+def findClosest(query: String, candidates: List String, prefix: String): Option String =
+    if (strIsEmpty(query)) {
+        None
+    } else {
+        let bestName = cellNew("");
+        let bestDist = cellNew(999999);
+        let cur = cellNew(candidates);
+        let qLower = toLowerAscii(query);
+        while (!listIsEmpty(cellGet(cur))) {
+            match cellGet(cur) {
+                Nil -> (),
+                Cons(cand, rest) -> {
+                    cellSet(cur, rest);
+                    let d = editDistance(query, cand);
+                    let maxD = if (strLen(cand) <= 3 && strLen(query) <= 3) 1 else 2;
+                    let isPrefix = strLen(qLower) >= 2 && strStartsWith(toLowerAscii(cand), qLower);
+                    let effD = if (isPrefix && d > 1) 1 else d;
+                    if (effD <= maxD && effD < cellGet(bestDist)) {
+                        cellSet(bestDist, effD);
+                        cellSet(bestName, cand)
+                    } else ()
+                },
+            }
+        };
+        if (cellGet(bestDist) < 999999) Some(prefix + cellGet(bestName)) else None
+    }
 
 def allLongNames(cmd: Command): List String = {
     let out = vecNew();
@@ -815,7 +828,7 @@ def isNegativeNumberToken(tok: String): Bool =
         false
     } else {
         let b1 = strByteAt(tok, 1);
-        isDigitByte(b1) || b1 == 46
+        (isDigitByte(b1) || b1 == 46) && (isOk(parseInt(tok)) || isOk(parseFloat(tok)))
     }
 
 def currentArgRequiredAt(args: List ArgSpec, posCount: Int, idx: Int): Bool = match args {
@@ -1274,6 +1287,75 @@ def sliceVecToList(v: Vec String, startIdx: Int): List String = {
     vecToList(out)
 }
 
+def freezeFlags(flags: List FlagSpec, m: StrMap Int): List (String, Int) = {
+    let out = vecNew();
+    let seen: StrMap Bool = strMapNew();
+    let cur = cellNew(flags);
+    while (!listIsEmpty(cellGet(cur))) {
+        match cellGet(cur) {
+            Nil -> (),
+            Cons(f, rest) -> {
+                cellSet(cur, rest);
+                match strMapGet(seen, f.flagName) {
+                    Some(_) -> (),
+                    None -> {
+                        strMapInsert(seen, f.flagName, true);
+                        match strMapGet(m, f.flagName) {
+                            Some(n) if (n > 0) -> vecPush(out, (f.flagName, n)),
+                            _ -> (),
+                        }
+                    },
+                }
+            },
+        }
+    };
+    vecToList(out)
+}
+
+def freezeEntries(opts: List OptSpec, args: List ArgSpec, m: StrMap (List a)): List (String, List a) = {
+    let out = vecNew();
+    let seen: StrMap Bool = strMapNew();
+    let oc = cellNew(opts);
+    while (!listIsEmpty(cellGet(oc))) {
+        match cellGet(oc) {
+            Nil -> (),
+            Cons(o, rest) -> {
+                cellSet(oc, rest);
+                match strMapGet(seen, o.optName) {
+                    Some(_) -> (),
+                    None -> {
+                        strMapInsert(seen, o.optName, true);
+                        match strMapGet(m, o.optName) {
+                            Some(vs) -> vecPush(out, (o.optName, vs)),
+                            None -> (),
+                        }
+                    },
+                }
+            },
+        }
+    };
+    let ac = cellNew(args);
+    while (!listIsEmpty(cellGet(ac))) {
+        match cellGet(ac) {
+            Nil -> (),
+            Cons(a, rest) -> {
+                cellSet(ac, rest);
+                match strMapGet(seen, a.argName) {
+                    Some(_) -> (),
+                    None -> {
+                        strMapInsert(seen, a.argName, true);
+                        match strMapGet(m, a.argName) {
+                            Some(vs) -> vecPush(out, (a.argName, vs)),
+                            None -> (),
+                        }
+                    },
+                }
+            },
+        }
+    };
+    vecToList(out)
+}
+
 def parseWithPath(cmd: Command, argv: List String, cmdPath: String): Result ParseOutcome CliError = {
     let usage = renderUsageLine(cmd, cmdPath);
     let toks = listToVec(argv);
@@ -1303,7 +1385,13 @@ def parseWithPath(cmd: Command, argv: List String, cmdPath: String): Result Pars
                 Some(eqPos) -> (strSlice(tok, 2, eqPos), Some(strSlice(tok, eqPos + 1, strLen(tok)))),
                 None -> (strSlice(tok, 2, strLen(tok)), None),
             };
-            if (name == "help" && !hasUserLong(cmd, "help")) {
+            if (strIsEmpty(name)) {
+                cellSet(earlyOut, Some(Err(UnknownFlag {
+                    errFlag: tok,
+                    errSuggestion: None,
+                    errUsage: usage,
+                })))
+            } else if (name == "help" && !hasUserLong(cmd, "help")) {
                 match inlineVal {
                     Some(_) -> cellSet(earlyOut, Some(Err(FlagTakesNoValue { errFlag: "--help", errUsage: usage }))),
                     None -> cellSet(earlyOut, Some(Ok(ShowHelp(renderHelpWithPath(cmd, cmdPath))))),
@@ -1599,9 +1687,9 @@ def parseWithPath(cmd: Command, argv: List String, cmdPath: String): Result Pars
                                 } else {
                                     Ok(Parsed(MkMatches {
                                         matchCmd: cmd.cmdName,
-                                        matchFlags: flagCounts,
-                                        matchValues: valMap,
-                                        matchRaws: rawMap,
+                                        matchFlags: freezeFlags(cmd.cmdFlags, flagCounts),
+                                        matchValues: freezeEntries(cmd.cmdOpts, cmd.cmdArgs, valMap),
+                                        matchRaws: freezeEntries(cmd.cmdOpts, cmd.cmdArgs, rawMap),
                                         matchSub: cellGet(subMatch),
                                     }))
                                 },
@@ -1643,6 +1731,15 @@ pub def parseEnv(cmd: Command): Result ParseOutcome CliError = {
     parse(cmd, rawArgs)
 }
 
+def emptyMatches(name: String): Matches =
+    MkMatches {
+        matchCmd: name,
+        matchFlags: [],
+        matchValues: [],
+        matchRaws: [],
+        matchSub: None,
+    }
+
 /// Parse `sys.env.args()` and either return `Matches`, print help/version and exit `0`,
 /// or print the formatted diagnostic to stderr and exit `2`.
 pub def runOrExit(cmd: Command): Matches =
@@ -1651,41 +1748,28 @@ pub def runOrExit(cmd: Command): Matches =
         Ok(ShowHelp(h)) -> {
             printLn(h);
             exit(0);
-            MkMatches {
-                matchCmd: cmd.cmdName,
-                matchFlags: strMapNew(),
-                matchValues: strMapNew(),
-                matchRaws: strMapNew(),
-                matchSub: None,
-            }
+            emptyMatches(cmd.cmdName)
         },
         Ok(ShowVersion(v)) -> {
             printLn(v);
             exit(0);
-            MkMatches {
-                matchCmd: cmd.cmdName,
-                matchFlags: strMapNew(),
-                matchValues: strMapNew(),
-                matchRaws: strMapNew(),
-                matchSub: None,
-            }
+            emptyMatches(cmd.cmdName)
         },
         Err(e) -> {
             eprintLn(formatError(e));
             exit(2);
-            MkMatches {
-                matchCmd: cmd.cmdName,
-                matchFlags: strMapNew(),
-                matchValues: strMapNew(),
-                matchRaws: strMapNew(),
-                matchSub: None,
-            }
+            emptyMatches(cmd.cmdName)
         },
     }
 
 // ============================================================================
 // Matches Accessors
 // ============================================================================
+
+def assocGet(xs: List (String, a), key: String): Option a = match xs {
+    Nil -> None,
+    Cons((k, v), rest) -> if (k == key) Some(v) else assocGet(rest, key),
+}
 
 def lastOfList(xs: List a): Option a = match xs {
     Nil -> None,
@@ -1701,28 +1785,28 @@ pub def getFlag(m: Matches, name: String): Bool = getFlagCount(m, name) > 0
 
 /// Return how many times boolean flag `name` was passed (e.g. `-vvv` returns `3`).
 pub def getFlagCount(m: Matches, name: String): Int =
-    match strMapGet(m.matchFlags, name) {
+    match assocGet(m.matchFlags, name) {
         Some(n) -> n,
         None -> 0,
     }
 
 /// Return the raw string value of option or positional argument `name` (last value if repeated).
 pub def getRaw(m: Matches, name: String): Option String =
-    match strMapGet(m.matchRaws, name) {
+    match assocGet(m.matchRaws, name) {
         Some(xs) -> lastOfList(xs),
         None -> None,
     }
 
 /// Return all raw string values of a repeatable option or variadic positional argument `name`.
 pub def getRawAll(m: Matches, name: String): List String =
-    match strMapGet(m.matchRaws, name) {
+    match assocGet(m.matchRaws, name) {
         Some(xs) -> xs,
         None -> [],
     }
 
 /// Return the parsed `String` value of option or positional argument `name`.
 pub def getString(m: Matches, name: String): Option String =
-    match strMapGet(m.matchValues, name) {
+    match assocGet(m.matchValues, name) {
         Some(xs) -> match lastOfList(xs) {
             Some(VString(s)) -> Some(s),
             _ -> None,
@@ -1732,7 +1816,7 @@ pub def getString(m: Matches, name: String): Option String =
 
 /// Return the parsed `Int` value of option or positional argument `name`.
 pub def getInt(m: Matches, name: String): Option Int =
-    match strMapGet(m.matchValues, name) {
+    match assocGet(m.matchValues, name) {
         Some(xs) -> match lastOfList(xs) {
             Some(VInt(v)) -> Some(v),
             _ -> None,
@@ -1742,7 +1826,7 @@ pub def getInt(m: Matches, name: String): Option Int =
 
 /// Return the parsed `Float` value of option or positional argument `name`.
 pub def getFloat(m: Matches, name: String): Option Float =
-    match strMapGet(m.matchValues, name) {
+    match assocGet(m.matchValues, name) {
         Some(xs) -> match lastOfList(xs) {
             Some(VFloat(v)) -> Some(v),
             _ -> None,
@@ -1752,7 +1836,7 @@ pub def getFloat(m: Matches, name: String): Option Float =
 
 /// Return the parsed `Bool` value of option or positional argument `name`.
 pub def getBool(m: Matches, name: String): Option Bool =
-    match strMapGet(m.matchValues, name) {
+    match assocGet(m.matchValues, name) {
         Some(xs) -> match lastOfList(xs) {
             Some(VBool(v)) -> Some(v),
             _ -> None,
@@ -1762,7 +1846,7 @@ pub def getBool(m: Matches, name: String): Option Bool =
 
 /// Return all parsed `String` values of option or positional argument `name` in order.
 pub def getStrings(m: Matches, name: String): List String =
-    match strMapGet(m.matchValues, name) {
+    match assocGet(m.matchValues, name) {
         None -> [],
         Some(xs) -> {
             let out = vecNew();
@@ -1783,7 +1867,7 @@ pub def getStrings(m: Matches, name: String): List String =
 
 /// Return all parsed `Int` values of option or positional argument `name` in order.
 pub def getInts(m: Matches, name: String): List Int =
-    match strMapGet(m.matchValues, name) {
+    match assocGet(m.matchValues, name) {
         None -> [],
         Some(xs) -> {
             let out = vecNew();
@@ -1804,7 +1888,7 @@ pub def getInts(m: Matches, name: String): List Int =
 
 /// Return all parsed `Float` values of option or positional argument `name` in order.
 pub def getFloats(m: Matches, name: String): List Float =
-    match strMapGet(m.matchValues, name) {
+    match assocGet(m.matchValues, name) {
         None -> [],
         Some(xs) -> {
             let out = vecNew();
@@ -1825,7 +1909,7 @@ pub def getFloats(m: Matches, name: String): List Float =
 
 /// Return all parsed `Bool` values of option or positional argument `name` in order.
 pub def getBools(m: Matches, name: String): List Bool =
-    match strMapGet(m.matchValues, name) {
+    match assocGet(m.matchValues, name) {
         None -> [],
         Some(xs) -> {
             let out = vecNew();

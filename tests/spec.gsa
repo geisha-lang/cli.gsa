@@ -469,5 +469,50 @@ def main(): Void = {
         _ -> { eprintLn("FAIL [dd_req_subcmd]: expected MissingSubcommand"); exit(1) },
     };
 
+    // 9. Regression: `--=foo` empty long option name must report `--=foo` with no suggestion
+    let singleLongApp = withFlag(app("single"), flag("x"));
+    match parse(singleLongApp, ["--=foo"]) {
+        Err(UnknownFlag { errFlag, errSuggestion, errUsage: _ }) -> {
+            assertEq("empty_long_flag", "--=foo", errFlag);
+            assertTrue("empty_long_no_suggest", match errSuggestion { None -> true, Some(_) -> false })
+        },
+        _ -> { eprintLn("FAIL [empty_long]: expected UnknownFlag"); exit(1) },
+    };
+
+    // 11. Regression: `isNegativeNumberToken` rejects `-.`, `-.foo`, `-1abc` while allowing `-3.14` / `-.5`
+    let numPosApp = withArg(app("numpos"), arg("val"));
+    match parse(numPosApp, ["-."]) {
+        Err(UnknownFlag { errFlag, errSuggestion: _, errUsage: _ }) -> assertEq("neg_dot_err", "-.", errFlag),
+        _ -> { eprintLn("FAIL [neg_dot]: expected UnknownFlag"); exit(1) },
+    };
+    match parse(numPosApp, ["-.foo"]) {
+        Err(UnknownFlag { errFlag, errSuggestion: _, errUsage: _ }) -> assertEq("neg_dot_foo_err", "-.", errFlag),
+        _ -> { eprintLn("FAIL [neg_dot_foo]: expected UnknownFlag"); exit(1) },
+    };
+    match parse(numPosApp, ["-1abc"]) {
+        Err(UnknownFlag { errFlag, errSuggestion: _, errUsage: _ }) -> assertEq("neg_1abc_err", "-1", errFlag),
+        _ -> { eprintLn("FAIL [neg_1abc]: expected UnknownFlag"); exit(1) },
+    };
+    let mNegHalf = mustParse("neg_half", numPosApp, ["-.5"]);
+    assertEq("neg_half_val", "-.5", match getString(mNegHalf, "val") { Some(s) -> s, None -> "" });
+    let mNegPi = mustParse("neg_pi", numPosApp, ["-3.14"]);
+    assertEq("neg_pi_val", "-3.14", match getString(mNegPi, "val") { Some(s) -> s, None -> "" });
+
+    // 12. Regression: `flagShort` / `optShort` normalize leading `-` and reject bare `-` / `--`
+    let normApp = withFlag(
+        withOpt(
+            withFlag(app("norm"), flagShort(flag("verbose"), "-v")),
+            optShort(intOpt("port"), "-p")
+        ),
+        flagShort(flag("bare"), "-")
+    );
+    let mNorm = mustParse("norm_short", normApp, ["-v", "-p", "7070"]);
+    assertTrue("norm_v", getFlag(mNorm, "verbose"));
+    assertEq("norm_p", "7070", match getInt(mNorm, "port") { Some(n) -> intToStr(n), None -> "" });
+    let normHelp = renderHelp(normApp);
+    assertTrue("norm_help_v", strContains(normHelp, "-v, --verbose"));
+    assertTrue("norm_help_p", strContains(normHelp, "-p, --port"));
+    assertTrue("norm_help_bare_no_dash", strContains(normHelp, "    --bare"));
+
     printLn("cli.gsa: all tests passed!")
 }

@@ -1,0 +1,41 @@
+use cli.{
+    app, command, withFlag, withOpt, withSubcommand,
+    flag, flagShort, intOpt, parse, Parsed,
+    getFlag, getInt, subcommandName
+}
+use std.option.{Some, None}
+use std.result.{Ok}
+use std.str.{intToStr}
+use std.task.{spawn, await}
+use sys.io.{eprintLn}
+use sys.proc.{exit}
+
+def main(): Void = {
+    let buildCmd = withFlag(command("build"), flagShort(flag("release"), "r"));
+    let cli = withSubcommand(
+        withOpt(
+            withFlag(app("demo"), flagShort(flag("verbose"), "v")),
+            intOpt("port")
+        ),
+        buildCmd
+    );
+
+    // Static & runtime `Send` verification: `ParseOutcome` and `Matches` cross `std.task.spawn`.
+    let outcome = parse(cli, ["-v", "--port=4242", "build", "-r"]);
+    let task = spawn(() -> match outcome {
+        Ok(Parsed(m)) -> {
+            let vFlag = if (getFlag(m, "verbose")) "1" else "0";
+            let portStr = match getInt(m, "port") { Some(p) -> intToStr(p), None -> "0" };
+            let subStr = match subcommandName(m) { Some(s) -> s, None -> "none" };
+            vFlag + ":" + portStr + ":" + subStr
+        },
+        _ -> "unexpected",
+    });
+    let res = await(task);
+    if (res != "1:4242:build") {
+        eprintLn("FAIL [send_matches_task]: expected '1:4242:build', got '" + res + "'");
+        exit(1)
+    } else ();
+
+    printLn("cli.gsa: Send task test passed!")
+}

@@ -56,13 +56,15 @@ jobs:
             echo "/opt/homebrew/opt/lld/bin" >> "$GITHUB_PATH"
           fi
 
-      - name: Typecheck, docs, unit tests, doctests & JS/Wasm32 smoke check
+      - name: Format, typecheck, docs, unit tests, doctests & JS/Wasm32 smoke check
         env:
           MACOSX_DEPLOYMENT_TARGET: "14.0"
         run: |
+          geisha fmt --check src/cli.gsa tests/spec.gsa tests/test_send.gsa
           geisha check
           geisha doc cli >/dev/null
           geisha test
+          geisha test --release
           geisha test --doc
           geisha --src-root src --target js -o /tmp/cli_spec.mjs tests/spec.gsa
           node /tmp/cli_spec.mjs
