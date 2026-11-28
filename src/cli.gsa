@@ -571,82 +571,94 @@ verified def min3(a: Int, b: Int, c: Int): Int
     ensures r -> r <= a && r <= b && r <= c && (r == a || r == b || r == c)
 = min2(min2(a, b), c)
 
-verified def strEqBytesLoop(a: String, b: String, n: Int, i: Int): Bool
+verified def lowerAsciiByte(b: Int): Int =
+    if (b >= 65 && b <= 90) b + 32 else b
+
+verified def eqIgnoreAsciiCaseLoop(a: String, b: String, n: Int, i: Int): Bool
     requires n == strLen(a) && n == strLen(b) && 0 <= i && i <= n
     decreases n - i
 = if (i >= n) true
-else if (strByteAt(a, i) != strByteAt(b, i)) false
-else strEqBytesLoop(a, b, n, i + 1)
+else if (lowerAsciiByte(strByteAt(a, i)) != lowerAsciiByte(strByteAt(b, i))) false
+else eqIgnoreAsciiCaseLoop(a, b, n, i + 1)
 
-verified def strEqFast(a: String, b: String): Bool = {
+verified def eqIgnoreAsciiCase(a: String, b: String): Bool = {
     let na = strLen(a);
     let nb = strLen(b);
-    if (na != nb) false else strEqBytesLoop(a, b, na, 0)
+    if (na != nb) false else eqIgnoreAsciiCaseLoop(a, b, na, 0)
+}
+
+verified def startsWithIgnoreAsciiCaseLoop(s: String, prefix: String, np: Int, i: Int): Bool
+    requires np <= strLen(s) && np == strLen(prefix) && 0 <= i && i <= np
+    decreases np - i
+= if (i >= np) true
+else if (lowerAsciiByte(strByteAt(s, i)) != lowerAsciiByte(strByteAt(prefix, i))) false
+else startsWithIgnoreAsciiCaseLoop(s, prefix, np, i + 1)
+
+verified def startsWithIgnoreAsciiCase(s: String, prefix: String): Bool = {
+    let ns = strLen(s);
+    let np = strLen(prefix);
+    if (np > ns) false else startsWithIgnoreAsciiCaseLoop(s, prefix, np, 0)
 }
 
 /// Compute Levenshtein edit distance between two strings (case-insensitive ASCII).
 verified def editDistance(a0: String, b0: String): Int
     ensures r -> r >= 0
-= {
-    let a = toLowerAscii(a0);
-    let b = toLowerAscii(b0);
-    if (strEqFast(a, b)) {
-        0
+= if (eqIgnoreAsciiCase(a0, b0)) {
+    0
+} else {
+    let m = strLen(a0);
+    let n = strLen(b0);
+    if (m == 0) {
+        n
+    } else if (n == 0) {
+        m
+    } else if (m >= 2147483647 || n >= 2147483647) {
+        2147483647
     } else {
-        let m = strLen(a);
-        let n = strLen(b);
-        if (m == 0) {
-            n
-        } else if (n == 0) {
-            m
-        } else if (m >= 2147483647 || n >= 2147483647) {
-            2147483647
-        } else {
-            let prev = arrayNew(n + 1, 0);
-            let curr = arrayNew(n + 1, 0);
-            let j0 = cellNew(0);
-            while (cellGet(j0) <= n)
-                invariant 0 <= cellGet(j0) && cellGet(j0) <= n + 1 && arrayLen(prev) == n + 1 && arrayLen(curr) == n + 1
-                decreases n + 1 - cellGet(j0)
+        let prev = arrayNew(n + 1, 0);
+        let curr = arrayNew(n + 1, 0);
+        let j0 = cellNew(0);
+        while (cellGet(j0) <= n)
+            invariant 0 <= cellGet(j0) && cellGet(j0) <= n + 1 && arrayLen(prev) == n + 1 && arrayLen(curr) == n + 1
+            decreases n + 1 - cellGet(j0)
+        {
+            arraySet(prev, cellGet(j0), cellGet(j0));
+            cellSet(j0, cellGet(j0) + 1)
+        };
+        let i = cellNew(1);
+        while (cellGet(i) <= m)
+            invariant 1 <= cellGet(i) && cellGet(i) <= m + 1 && arrayLen(prev) == n + 1 && arrayLen(curr) == n + 1
+            decreases m + 1 - cellGet(i)
+        {
+            let ii = cellGet(i);
+            arraySet(curr, 0, ii);
+            let ca = lowerAsciiByte(strByteAt(a0, ii - 1));
+            let j = cellNew(1);
+            while (cellGet(j) <= n)
+                invariant 1 <= cellGet(j) && cellGet(j) <= n + 1 && arrayLen(prev) == n + 1 && arrayLen(curr) == n + 1
+                decreases n + 1 - cellGet(j)
             {
-                arraySet(prev, cellGet(j0), cellGet(j0));
-                cellSet(j0, cellGet(j0) + 1)
+                let jj = cellGet(j);
+                let cb = lowerAsciiByte(strByteAt(b0, jj - 1));
+                let cost = if (ca == cb) 0 else 1;
+                let del = arrayGet(prev, jj) + 1;
+                let ins = arrayGet(curr, jj - 1) + 1;
+                let sub = arrayGet(prev, jj - 1) + cost;
+                arraySet(curr, jj, min3(del, ins, sub));
+                cellSet(j, jj + 1)
             };
-            let i = cellNew(1);
-            while (cellGet(i) <= m)
-                invariant 1 <= cellGet(i) && cellGet(i) <= m + 1 && arrayLen(prev) == n + 1 && arrayLen(curr) == n + 1
-                decreases m + 1 - cellGet(i)
+            let k = cellNew(0);
+            while (cellGet(k) <= n)
+                invariant 0 <= cellGet(k) && cellGet(k) <= n + 1 && arrayLen(prev) == n + 1 && arrayLen(curr) == n + 1
+                decreases n + 1 - cellGet(k)
             {
-                let ii = cellGet(i);
-                arraySet(curr, 0, ii);
-                let ca = strByteAt(a, ii - 1);
-                let j = cellNew(1);
-                while (cellGet(j) <= n)
-                    invariant 1 <= cellGet(j) && cellGet(j) <= n + 1 && arrayLen(prev) == n + 1 && arrayLen(curr) == n + 1
-                    decreases n + 1 - cellGet(j)
-                {
-                    let jj = cellGet(j);
-                    let cb = strByteAt(b, jj - 1);
-                    let cost = if (ca == cb) 0 else 1;
-                    let del = arrayGet(prev, jj) + 1;
-                    let ins = arrayGet(curr, jj - 1) + 1;
-                    let sub = arrayGet(prev, jj - 1) + cost;
-                    arraySet(curr, jj, min3(del, ins, sub));
-                    cellSet(j, jj + 1)
-                };
-                let k = cellNew(0);
-                while (cellGet(k) <= n)
-                    invariant 0 <= cellGet(k) && cellGet(k) <= n + 1 && arrayLen(prev) == n + 1 && arrayLen(curr) == n + 1
-                    decreases n + 1 - cellGet(k)
-                {
-                    arraySet(prev, cellGet(k), arrayGet(curr, cellGet(k)));
-                    cellSet(k, cellGet(k) + 1)
-                };
-                cellSet(i, ii + 1)
+                arraySet(prev, cellGet(k), arrayGet(curr, cellGet(k)));
+                cellSet(k, cellGet(k) + 1)
             };
-            let dist = arrayGet(prev, n);
-            if (dist < 0) 0 else dist
-        }
+            cellSet(i, ii + 1)
+        };
+        let dist = arrayGet(prev, n);
+        if (dist < 0) 0 else dist
     }
 }
 
@@ -656,20 +668,29 @@ verified def findClosest(query: String, candidates: List String, prefix: String)
     } else {
         let bestName = cellNew("");
         let bestDist = cellNew(999999);
+        let qLen = strLen(query);
         let cur = cellNew(candidates);
-        let qLower = toLowerAscii(query);
         while (!listIsEmpty(cellGet(cur))) {
             match cellGet(cur) {
                 Nil -> (),
                 Cons(cand, rest) -> {
                     cellSet(cur, rest);
-                    let d = editDistance(query, cand);
-                    let maxD = if (strLen(cand) <= 3 && strLen(query) <= 3) 1 else 2;
-                    let isPrefix = strLen(qLower) >= 2 && strStartsWith(toLowerAscii(cand), qLower);
-                    let effD = if (isPrefix && d > 1) 1 else d;
-                    if (effD <= maxD && effD < cellGet(bestDist)) {
-                        cellSet(bestDist, effD);
-                        cellSet(bestName, cand)
+                    let cLen = strLen(cand);
+                    let maxD = if (cLen <= 3 && qLen <= 3) 1 else 2;
+                    let isPrefix = qLen >= 2 && startsWithIgnoreAsciiCase(cand, query);
+                    let lenDiff = if (qLen >= cLen) qLen - cLen else cLen - qLen;
+                    if (isPrefix) {
+                        let effD = if (qLen == cLen) 0 else 1;
+                        if (effD <= maxD && effD < cellGet(bestDist)) {
+                            cellSet(bestDist, effD);
+                            cellSet(bestName, cand)
+                        } else ()
+                    } else if (lenDiff <= maxD) {
+                        let d = editDistance(query, cand);
+                        if (d <= maxD && d < cellGet(bestDist)) {
+                            cellSet(bestDist, d);
+                            cellSet(bestName, cand)
+                        } else ()
                     } else ()
                 },
             }
