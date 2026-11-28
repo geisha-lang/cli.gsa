@@ -395,5 +395,79 @@ def main(): Void = {
         None -> { eprintLn("FAIL [get_sub]: expected Some"); exit(1) },
     };
 
+    // 8. Regression: parent command with required positional arg + required subcommand
+    //    and `--` followed by a token matching a subcommand name
+    let syncCmd = withFlag(
+        withAbout(command("sync"), "Synchronize repository"),
+        flagShort(flag("force"), "f")
+    );
+    let toolApp = withSubcommand(
+        withSubcommandRequired(
+            withArg(
+                withAbout(app("tool"), "Repository tool"),
+                argHelp(argRequired(arg("repo")), "Repository name")
+            ),
+            true
+        ),
+        syncCmd
+    );
+    let mTool = mustParse("pos_plus_subcmd", toolApp, ["myrepo", "sync", "-f"]);
+    assertEq("tool_repo", "myrepo", match getString(mTool, "repo") { Some(s) -> s, None -> "" });
+    assertEq("tool_sub_name", "sync", match subcommandName(mTool) { Some(s) -> s, None -> "" });
+    match subcommandMatches(mTool) {
+        Some(sm) -> assertTrue("tool_sync_force", getFlag(sm, "force")),
+        None -> { eprintLn("FAIL [pos_plus_subcmd]: missing sync matches"); exit(1) },
+    };
+
+    // Positional value literally equal to subcommand name (`tool sync sync`)
+    let mToolSame = mustParse("pos_same_as_subcmd", toolApp, ["sync", "sync"]);
+    assertEq("tool_same_repo", "sync", match getString(mToolSame, "repo") { Some(s) -> s, None -> "" });
+    assertEq("tool_same_sub", "sync", match subcommandName(mToolSame) { Some(s) -> s, None -> "" });
+
+    // Unknown subcommand after filling required positional gives suggestion
+    match parse(toolApp, ["myrepo", "snyc"]) {
+        Err(UnknownSubcommand { errSubcommand, errSuggestion, errUsage: _ }) -> {
+            assertEq("tool_bad_sub", "snyc", errSubcommand);
+            assertEq("tool_bad_sub_suggest", "sync", match errSuggestion { Some(s) -> s, None -> "NONE" })
+        },
+        _ -> { eprintLn("FAIL [tool_bad_sub]: expected UnknownSubcommand"); exit(1) },
+    };
+
+    // Required positional + optional positional + required subcommand
+    let toolOptApp = withSubcommand(
+        withSubcommandRequired(
+            withArg(
+                withArg(app("tool2"), argRequired(arg("repo"))),
+                argDefault(arg("branch"), "main")
+            ),
+            true
+        ),
+        syncCmd
+    );
+    let mToolOpt1 = mustParse("pos_req_opt_sub_skip_opt", toolOptApp, ["myrepo", "sync"]);
+    assertEq("tool2_repo1", "myrepo", match getString(mToolOpt1, "repo") { Some(s) -> s, None -> "" });
+    assertEq("tool2_branch1", "main", match getString(mToolOpt1, "branch") { Some(s) -> s, None -> "" });
+    assertEq("tool2_sub1", "sync", match subcommandName(mToolOpt1) { Some(s) -> s, None -> "" });
+
+    let mToolOpt2 = mustParse("pos_req_opt_sub_with_opt", toolOptApp, ["myrepo", "dev", "sync"]);
+    assertEq("tool2_repo2", "myrepo", match getString(mToolOpt2, "repo") { Some(s) -> s, None -> "" });
+    assertEq("tool2_branch2", "dev", match getString(mToolOpt2, "branch") { Some(s) -> s, None -> "" });
+    assertEq("tool2_sub2", "sync", match subcommandName(mToolOpt2) { Some(s) -> s, None -> "" });
+
+    // `--` followed by a token named like a subcommand must stay positional, never dispatch subcommand
+    let optSubApp = withSubcommand(
+        withArg(app("opttool"), arg("target")),
+        syncCmd
+    );
+    let mDashSub = mustParse("double_dash_subcmd_name", optSubApp, ["--", "sync"]);
+    assertEq("dd_target", "sync", match getString(mDashSub, "target") { Some(s) -> s, None -> "" });
+    assertTrue("dd_no_subcmd", match subcommandName(mDashSub) { None -> true, Some(_) -> false });
+
+    // Even when required subcommand is enabled, `tool myrepo -- sync` must not treat `sync` as subcommand
+    match parse(toolApp, ["myrepo", "--", "sync"]) {
+        Err(MissingSubcommand { errUsage: _ }) -> (),
+        _ -> { eprintLn("FAIL [dd_req_subcmd]: expected MissingSubcommand"); exit(1) },
+    };
+
     printLn("cli.gsa: all tests passed!")
 }

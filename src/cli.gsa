@@ -818,6 +818,36 @@ def isNegativeNumberToken(tok: String): Bool =
         isDigitByte(b1) || b1 == 46
     }
 
+def currentArgRequiredAt(args: List ArgSpec, posCount: Int, idx: Int): Bool = match args {
+    Nil -> false,
+    Cons(a, rest) ->
+        if (a.argMultiple) {
+            posCount == idx && a.argRequired
+        } else if (posCount == idx) {
+            a.argRequired
+        } else {
+            currentArgRequiredAt(rest, posCount, idx + 1)
+        },
+}
+
+def currentArgRequired(args: List ArgSpec, posCount: Int): Bool =
+    currentArgRequiredAt(args, posCount, 0)
+
+def acceptsMorePositionalsAt(args: List ArgSpec, posCount: Int, idx: Int): Bool = match args {
+    Nil -> false,
+    Cons(a, rest) ->
+        if (a.argMultiple) {
+            true
+        } else if (posCount == idx) {
+            true
+        } else {
+            acceptsMorePositionalsAt(rest, posCount, idx + 1)
+        },
+}
+
+def acceptsMorePositionals(args: List ArgSpec, posCount: Int): Bool =
+    acceptsMorePositionalsAt(args, posCount, 0)
+
 // ============================================================================
 // Help & Version Rendering
 // ============================================================================
@@ -1382,30 +1412,37 @@ def parseWithPath(cmd: Command, argv: List String, cmdPath: String): Result Pars
                 }
             }
         } else {
-            // Non-flag token: check subcommands first if no positionals have been collected yet
-            if (!listIsEmpty(cmd.cmdSubcommands) && vecLen(posVec) == 0) {
-                match findSubcommand(cmd.cmdSubcommands, tok) {
-                    Some(sub) -> {
-                        let subArgv = sliceVecToList(toks, cellGet(idx));
-                        cellSet(idx, nToks);
-                        match parseWithPath(sub, subArgv, cmdPath + " " + sub.cmdName) {
-                            Ok(Parsed(sm)) -> cellSet(subMatch, Some((sub.cmdName, sm))),
-                            Ok(ShowHelp(h)) -> cellSet(earlyOut, Some(Ok(ShowHelp(h)))),
-                            Ok(ShowVersion(v)) -> cellSet(earlyOut, Some(Ok(ShowVersion(v)))),
-                            Err(e) -> cellSet(earlyOut, Some(Err(e))),
-                        }
-                    },
-                    None -> {
-                        if (listIsEmpty(cmd.cmdArgs)) {
-                            cellSet(earlyOut, Some(Err(UnknownSubcommand {
-                                errSubcommand: tok,
-                                errSuggestion: suggestSubcommand(cmd, tok),
-                                errUsage: usage,
-                            })))
-                        } else {
-                            vecPush(posVec, tok)
-                        }
-                    },
+            // Non-flag token (before `--`):
+            // Fill any currently required positional slot first; otherwise check subcommands
+            // before falling back to optional/variadic positional arguments.
+            if (!listIsEmpty(cmd.cmdSubcommands)) {
+                let posCount = vecLen(posVec);
+                if (currentArgRequired(cmd.cmdArgs, posCount)) {
+                    vecPush(posVec, tok)
+                } else {
+                    match findSubcommand(cmd.cmdSubcommands, tok) {
+                        Some(sub) -> {
+                            let subArgv = sliceVecToList(toks, cellGet(idx));
+                            cellSet(idx, nToks);
+                            match parseWithPath(sub, subArgv, cmdPath + " " + sub.cmdName) {
+                                Ok(Parsed(sm)) -> cellSet(subMatch, Some((sub.cmdName, sm))),
+                                Ok(ShowHelp(h)) -> cellSet(earlyOut, Some(Ok(ShowHelp(h)))),
+                                Ok(ShowVersion(v)) -> cellSet(earlyOut, Some(Ok(ShowVersion(v)))),
+                                Err(e) -> cellSet(earlyOut, Some(Err(e))),
+                            }
+                        },
+                        None -> {
+                            if (acceptsMorePositionals(cmd.cmdArgs, posCount)) {
+                                vecPush(posVec, tok)
+                            } else {
+                                cellSet(earlyOut, Some(Err(UnknownSubcommand {
+                                    errSubcommand: tok,
+                                    errSuggestion: suggestSubcommand(cmd, tok),
+                                    errUsage: usage,
+                                })))
+                            }
+                        },
+                    }
                 }
             } else {
                 vecPush(posVec, tok)
