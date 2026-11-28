@@ -1,0 +1,1823 @@
+// Pure-Geisha declarative command-line argument parser (`cli`).
+// Zero external C dependencies; portable across native, wasm32, and JS targets.
+
+use std.option.{Option, Some, None}
+use std.result.{Result, Ok, Err}
+use std.list.{listLen, listIsEmpty, listRev, listAppend}
+use std.vec.{Vec, vecNew, vecPush, vecLen, vecGetOr, vecToList}
+use std.map.{StrMap, strMapNew, strMapGet, strMapInsert}
+use std.buf.{StringBuf, bufNew, bufPushByte, bufPushStr, bufPushLine, bufToString}
+use std.str.{intToStr, floatToStr, boolToStr, parseInt, parseFloat, strStartsWith, strIndexOfByte, strIsEmpty}
+use std.char.{isDigitByte}
+use sys.env.{args}
+use sys.io.{eprintLn}
+use sys.proc.{exit}
+
+// ============================================================================
+// Public Types
+// ============================================================================
+
+/// Expected scalar type for an option or positional argument value.
+pub data ValueKind : Eq {
+    ValString,
+    ValInt,
+    ValFloat,
+    ValBool,
+}
+
+/// Typed value produced by parsing an option or positional argument.
+pub data Value : Eq {
+    VString(String),
+    VInt(Int),
+    VFloat(Float),
+    VBool(Bool),
+}
+
+/// Specification for a boolean switch (`--flag` / `-f`).
+pub data FlagSpec {
+    MkFlagSpec {
+        flagName: String,
+        flagShort: Option String,
+        flagHelp: String,
+    },
+}
+
+/// Specification for a value-taking option (`--opt val`, `--opt=val`, `-o val`).
+pub data OptSpec {
+    MkOptSpec {
+        optName: String,
+        optShort: Option String,
+        optKind: ValueKind,
+        optValueName: Option String,
+        optDefault: Option String,
+        optRequired: Bool,
+        optMultiple: Bool,
+        optHelp: String,
+    },
+}
+
+/// Specification for a positional argument (`<INPUT>`, `[OUTPUT]`, `<FILES>...`).
+pub data ArgSpec {
+    MkArgSpec {
+        argName: String,
+        argKind: ValueKind,
+        argDefault: Option String,
+        argRequired: Bool,
+        argMultiple: Bool,
+        argHelp: String,
+    },
+}
+
+/// Declarative CLI command specification (used for both the root `App` and nested subcommands).
+pub data Command {
+    MkCommand {
+        cmdName: String,
+        cmdVersion: Option String,
+        cmdAbout: Option String,
+        cmdUsage: Option String,
+        cmdSubcommandRequired: Bool,
+        cmdFlags: List FlagSpec,
+        cmdOpts: List OptSpec,
+        cmdArgs: List ArgSpec,
+        cmdSubcommands: List Command,
+    },
+}
+
+/// Top-level CLI application (alias for `Command`).
+pub type App = Command
+
+/// Parsed command-line arguments, flags, options, and matched subcommand.
+pub data Matches {
+    MkMatches {
+        matchCmd: String,
+        matchFlags: StrMap Int,
+        matchValues: StrMap (List Value),
+        matchRaws: StrMap (List String),
+        matchSub: Option (String, Matches),
+    },
+}
+
+/// Successful outcome of parsing command-line arguments.
+pub data ParseOutcome {
+    /// Arguments were parsed into structured `Matches`.
+    Parsed(Matches),
+    /// `--help` or `-h` was requested; payload is the formatted help text.
+    ShowHelp(String),
+    /// `--version` or `-V` was requested; payload is the formatted version line.
+    ShowVersion(String),
+}
+
+/// Structured diagnostic error returned when argument parsing fails.
+pub data CliError {
+    /// An unrecognized `--flag` or `-f` was encountered, with optional fuzzy suggestion.
+    UnknownFlag {
+        errFlag: String,
+        errSuggestion: Option String,
+        errUsage: String,
+    },
+    /// A boolean flag was given an inline value such as `--verbose=1`.
+    FlagTakesNoValue {
+        errFlag: String,
+        errUsage: String,
+    },
+    /// An option expected a value, but the argument list ended before one was provided.
+    MissingOptionValue {
+        errOption: String,
+        errValueName: String,
+        errUsage: String,
+    },
+    /// A value failed to parse into the declared `ValueKind`.
+    InvalidValue {
+        errTarget: String,
+        errRaw: String,
+        errExpected: ValueKind,
+        errDetail: String,
+        errUsage: String,
+    },
+    /// A required option was not supplied.
+    MissingRequiredOption {
+        errOption: String,
+        errUsage: String,
+    },
+    /// A required positional argument was not supplied.
+    MissingRequiredArg {
+        errArg: String,
+        errUsage: String,
+    },
+    /// An extra positional argument was supplied after all declared positionals were filled.
+    UnexpectedArg {
+        errArg: String,
+        errUsage: String,
+    },
+    /// An unrecognized subcommand was supplied, with optional fuzzy suggestion.
+    UnknownSubcommand {
+        errSubcommand: String,
+        errSuggestion: Option String,
+        errUsage: String,
+    },
+    /// A command with `subcommandRequired` enabled was invoked without a subcommand.
+    MissingSubcommand {
+        errUsage: String,
+    },
+}
+
+// ============================================================================
+// Declarative Builders — Command / App
+// ============================================================================
+
+/// Create a new `Command` specification with the given name.
+pub def command(name: String): Command =
+    MkCommand {
+        cmdName: name,
+        cmdVersion: None,
+        cmdAbout: None,
+        cmdUsage: None,
+        cmdSubcommandRequired: false,
+        cmdFlags: [],
+        cmdOpts: [],
+        cmdArgs: [],
+        cmdSubcommands: [],
+    }
+
+/// Create a new top-level `App` specification with the given program name.
+///
+/// ```geisha
+/// use cli.{app, withVersion, withAbout, withFlag, flag, flagShort, parse, Parsed, getFlag}
+/// use std.result.{Ok}
+///
+/// let cli = withFlag(
+///     withAbout(withVersion(app("demo"), "1.0.0"), "Demo tool"),
+///     flagShort(flag("verbose"), "v")
+/// );
+/// match parse(cli, ["-v"]) {
+///     Ok(Parsed(m)) -> if (getFlag(m, "verbose")) printLn("ok") else printLn("fail"),
+///     _ -> printLn("err"),
+/// }
+/// // expect: ok
+/// ```
+pub def app(name: String): App = command(name)
+
+/// Attach a version string to a command (enables `--version` / `-V`).
+pub def withVersion(cmd: Command, ver: String): Command =
+    MkCommand {
+        cmdName: cmd.cmdName,
+        cmdVersion: Some(ver),
+        cmdAbout: cmd.cmdAbout,
+        cmdUsage: cmd.cmdUsage,
+        cmdSubcommandRequired: cmd.cmdSubcommandRequired,
+        cmdFlags: cmd.cmdFlags,
+        cmdOpts: cmd.cmdOpts,
+        cmdArgs: cmd.cmdArgs,
+        cmdSubcommands: cmd.cmdSubcommands,
+    }
+
+/// Attach a short description to a command (displayed in `--help` and subcommand listings).
+pub def withAbout(cmd: Command, desc: String): Command =
+    MkCommand {
+        cmdName: cmd.cmdName,
+        cmdVersion: cmd.cmdVersion,
+        cmdAbout: Some(desc),
+        cmdUsage: cmd.cmdUsage,
+        cmdSubcommandRequired: cmd.cmdSubcommandRequired,
+        cmdFlags: cmd.cmdFlags,
+        cmdOpts: cmd.cmdOpts,
+        cmdArgs: cmd.cmdArgs,
+        cmdSubcommands: cmd.cmdSubcommands,
+    }
+
+/// Override the auto-generated `Usage:` line for a command.
+pub def withUsage(cmd: Command, customUsage: String): Command =
+    MkCommand {
+        cmdName: cmd.cmdName,
+        cmdVersion: cmd.cmdVersion,
+        cmdAbout: cmd.cmdAbout,
+        cmdUsage: Some(customUsage),
+        cmdSubcommandRequired: cmd.cmdSubcommandRequired,
+        cmdFlags: cmd.cmdFlags,
+        cmdOpts: cmd.cmdOpts,
+        cmdArgs: cmd.cmdArgs,
+        cmdSubcommands: cmd.cmdSubcommands,
+    }
+
+/// Require a subcommand to be selected when invoking this command.
+pub def withSubcommandRequired(cmd: Command, required: Bool): Command =
+    MkCommand {
+        cmdName: cmd.cmdName,
+        cmdVersion: cmd.cmdVersion,
+        cmdAbout: cmd.cmdAbout,
+        cmdUsage: cmd.cmdUsage,
+        cmdSubcommandRequired: required,
+        cmdFlags: cmd.cmdFlags,
+        cmdOpts: cmd.cmdOpts,
+        cmdArgs: cmd.cmdArgs,
+        cmdSubcommands: cmd.cmdSubcommands,
+    }
+
+/// Register a boolean flag on a command.
+pub def withFlag(cmd: Command, spec: FlagSpec): Command =
+    MkCommand {
+        cmdName: cmd.cmdName,
+        cmdVersion: cmd.cmdVersion,
+        cmdAbout: cmd.cmdAbout,
+        cmdUsage: cmd.cmdUsage,
+        cmdSubcommandRequired: cmd.cmdSubcommandRequired,
+        cmdFlags: listAppend(cmd.cmdFlags, [spec]),
+        cmdOpts: cmd.cmdOpts,
+        cmdArgs: cmd.cmdArgs,
+        cmdSubcommands: cmd.cmdSubcommands,
+    }
+
+/// Register a value-taking option on a command.
+pub def withOpt(cmd: Command, spec: OptSpec): Command =
+    MkCommand {
+        cmdName: cmd.cmdName,
+        cmdVersion: cmd.cmdVersion,
+        cmdAbout: cmd.cmdAbout,
+        cmdUsage: cmd.cmdUsage,
+        cmdSubcommandRequired: cmd.cmdSubcommandRequired,
+        cmdFlags: cmd.cmdFlags,
+        cmdOpts: listAppend(cmd.cmdOpts, [spec]),
+        cmdArgs: cmd.cmdArgs,
+        cmdSubcommands: cmd.cmdSubcommands,
+    }
+
+/// Register a positional argument on a command.
+pub def withArg(cmd: Command, spec: ArgSpec): Command =
+    MkCommand {
+        cmdName: cmd.cmdName,
+        cmdVersion: cmd.cmdVersion,
+        cmdAbout: cmd.cmdAbout,
+        cmdUsage: cmd.cmdUsage,
+        cmdSubcommandRequired: cmd.cmdSubcommandRequired,
+        cmdFlags: cmd.cmdFlags,
+        cmdOpts: cmd.cmdOpts,
+        cmdArgs: listAppend(cmd.cmdArgs, [spec]),
+        cmdSubcommands: cmd.cmdSubcommands,
+    }
+
+/// Register a subcommand on a command (supports arbitrary nesting).
+pub def withSubcommand(cmd: Command, sub: Command): Command =
+    MkCommand {
+        cmdName: cmd.cmdName,
+        cmdVersion: cmd.cmdVersion,
+        cmdAbout: cmd.cmdAbout,
+        cmdUsage: cmd.cmdUsage,
+        cmdSubcommandRequired: cmd.cmdSubcommandRequired,
+        cmdFlags: cmd.cmdFlags,
+        cmdOpts: cmd.cmdOpts,
+        cmdArgs: cmd.cmdArgs,
+        cmdSubcommands: listAppend(cmd.cmdSubcommands, [sub]),
+    }
+
+// ============================================================================
+// Declarative Builders — FlagSpec, OptSpec, ArgSpec
+// ============================================================================
+
+/// Create a boolean flag specification (`--<name>`).
+pub def flag(name: String): FlagSpec =
+    MkFlagSpec {
+        flagName: name,
+        flagShort: None,
+        flagHelp: "",
+    }
+
+/// Assign a single-character short alias (`-f`) to a `FlagSpec`.
+pub def flagShort(spec: FlagSpec, short: String): FlagSpec =
+    MkFlagSpec {
+        flagName: spec.flagName,
+        flagShort: if (strIsEmpty(short)) None else Some(strSlice(short, 0, 1)),
+        flagHelp: spec.flagHelp,
+    }
+
+/// Assign a help description to a `FlagSpec`.
+pub def flagHelp(spec: FlagSpec, help: String): FlagSpec =
+    MkFlagSpec {
+        flagName: spec.flagName,
+        flagShort: spec.flagShort,
+        flagHelp: help,
+    }
+
+/// Create a value-taking option specification (`--<name> <VALUE>`), defaulting to `ValString`.
+pub def opt(name: String): OptSpec =
+    MkOptSpec {
+        optName: name,
+        optShort: None,
+        optKind: ValString,
+        optValueName: None,
+        optDefault: None,
+        optRequired: false,
+        optMultiple: false,
+        optHelp: "",
+    }
+
+/// Create a `ValString` option specification.
+pub def stringOpt(name: String): OptSpec = opt(name)
+
+/// Create a `ValInt` option specification.
+pub def intOpt(name: String): OptSpec = optKind(opt(name), ValInt)
+
+/// Create a `ValFloat` option specification.
+pub def floatOpt(name: String): OptSpec = optKind(opt(name), ValFloat)
+
+/// Create a `ValBool` option specification.
+pub def boolOpt(name: String): OptSpec = optKind(opt(name), ValBool)
+
+/// Set the value type (`ValueKind`) of an `OptSpec`.
+pub def optKind(spec: OptSpec, kind: ValueKind): OptSpec =
+    MkOptSpec {
+        optName: spec.optName,
+        optShort: spec.optShort,
+        optKind: kind,
+        optValueName: spec.optValueName,
+        optDefault: spec.optDefault,
+        optRequired: spec.optRequired,
+        optMultiple: spec.optMultiple,
+        optHelp: spec.optHelp,
+    }
+
+/// Assign a single-character short alias (`-o`) to an `OptSpec`.
+pub def optShort(spec: OptSpec, short: String): OptSpec =
+    MkOptSpec {
+        optName: spec.optName,
+        optShort: if (strIsEmpty(short)) None else Some(strSlice(short, 0, 1)),
+        optKind: spec.optKind,
+        optValueName: spec.optValueName,
+        optDefault: spec.optDefault,
+        optRequired: spec.optRequired,
+        optMultiple: spec.optMultiple,
+        optHelp: spec.optHelp,
+    }
+
+/// Set the placeholder value name shown in `--help` (e.g. `PORT` for `--port <PORT>`).
+pub def optValueName(spec: OptSpec, valName: String): OptSpec =
+    MkOptSpec {
+        optName: spec.optName,
+        optShort: spec.optShort,
+        optKind: spec.optKind,
+        optValueName: Some(valName),
+        optDefault: spec.optDefault,
+        optRequired: spec.optRequired,
+        optMultiple: spec.optMultiple,
+        optHelp: spec.optHelp,
+    }
+
+/// Set a default string value for an `OptSpec` (parsed according to `optKind`).
+pub def optDefault(spec: OptSpec, defVal: String): OptSpec =
+    MkOptSpec {
+        optName: spec.optName,
+        optShort: spec.optShort,
+        optKind: spec.optKind,
+        optValueName: spec.optValueName,
+        optDefault: Some(defVal),
+        optRequired: spec.optRequired,
+        optMultiple: spec.optMultiple,
+        optHelp: spec.optHelp,
+    }
+
+/// Mark an `OptSpec` as required.
+pub def optRequired(spec: OptSpec): OptSpec =
+    MkOptSpec {
+        optName: spec.optName,
+        optShort: spec.optShort,
+        optKind: spec.optKind,
+        optValueName: spec.optValueName,
+        optDefault: spec.optDefault,
+        optRequired: true,
+        optMultiple: spec.optMultiple,
+        optHelp: spec.optHelp,
+    }
+
+/// Allow an `OptSpec` to be repeated multiple times (collecting all values in order).
+pub def optMultiple(spec: OptSpec): OptSpec =
+    MkOptSpec {
+        optName: spec.optName,
+        optShort: spec.optShort,
+        optKind: spec.optKind,
+        optValueName: spec.optValueName,
+        optDefault: spec.optDefault,
+        optRequired: spec.optRequired,
+        optMultiple: true,
+        optHelp: spec.optHelp,
+    }
+
+/// Assign a help description to an `OptSpec`.
+pub def optHelp(spec: OptSpec, help: String): OptSpec =
+    MkOptSpec {
+        optName: spec.optName,
+        optShort: spec.optShort,
+        optKind: spec.optKind,
+        optValueName: spec.optValueName,
+        optDefault: spec.optDefault,
+        optRequired: spec.optRequired,
+        optMultiple: spec.optMultiple,
+        optHelp: help,
+    }
+
+/// Create a positional argument specification, defaulting to optional `ValString`.
+pub def arg(name: String): ArgSpec =
+    MkArgSpec {
+        argName: name,
+        argKind: ValString,
+        argDefault: None,
+        argRequired: false,
+        argMultiple: false,
+        argHelp: "",
+    }
+
+/// Set the value type (`ValueKind`) of an `ArgSpec`.
+pub def argKind(spec: ArgSpec, kind: ValueKind): ArgSpec =
+    MkArgSpec {
+        argName: spec.argName,
+        argKind: kind,
+        argDefault: spec.argDefault,
+        argRequired: spec.argRequired,
+        argMultiple: spec.argMultiple,
+        argHelp: spec.argHelp,
+    }
+
+/// Mark a positional argument as required.
+pub def argRequired(spec: ArgSpec): ArgSpec =
+    MkArgSpec {
+        argName: spec.argName,
+        argKind: spec.argKind,
+        argDefault: spec.argDefault,
+        argRequired: true,
+        argMultiple: spec.argMultiple,
+        argHelp: spec.argHelp,
+    }
+
+/// Set a default string value for an optional positional argument.
+pub def argDefault(spec: ArgSpec, defVal: String): ArgSpec =
+    MkArgSpec {
+        argName: spec.argName,
+        argKind: spec.argKind,
+        argDefault: Some(defVal),
+        argRequired: spec.argRequired,
+        argMultiple: spec.argMultiple,
+        argHelp: spec.argHelp,
+    }
+
+/// Mark a positional argument as variadic (consumes all remaining positional arguments).
+pub def argMultiple(spec: ArgSpec): ArgSpec =
+    MkArgSpec {
+        argName: spec.argName,
+        argKind: spec.argKind,
+        argDefault: spec.argDefault,
+        argRequired: spec.argRequired,
+        argMultiple: true,
+        argHelp: spec.argHelp,
+    }
+
+/// Assign a help description to an `ArgSpec`.
+pub def argHelp(spec: ArgSpec, help: String): ArgSpec =
+    MkArgSpec {
+        argName: spec.argName,
+        argKind: spec.argKind,
+        argDefault: spec.argDefault,
+        argRequired: spec.argRequired,
+        argMultiple: spec.argMultiple,
+        argHelp: help,
+    }
+
+// ============================================================================
+// Internal String, Case & Fuzzy Matching Helpers
+// ============================================================================
+
+def toLowerAscii(s: String): String = {
+    let n = strLen(s);
+    let b = bufNew();
+    let i = cellNew(0);
+    while (cellGet(i) < n) {
+        let ch = strByteAt(s, cellGet(i));
+        let lo = if (ch >= 65 && ch <= 90) ch + 32 else ch;
+        bufPushByte(b, lo);
+        cellSet(i, cellGet(i) + 1)
+    };
+    bufToString(b)
+}
+
+def toUpperAscii(s: String): String = {
+    let n = strLen(s);
+    let b = bufNew();
+    let i = cellNew(0);
+    while (cellGet(i) < n) {
+        let ch = strByteAt(s, cellGet(i));
+        let up = if (ch >= 97 && ch <= 122) ch - 32 else ch;
+        bufPushByte(b, up);
+        cellSet(i, cellGet(i) + 1)
+    };
+    bufToString(b)
+}
+
+def min2(a: Int, b: Int): Int = if (a < b) a else b
+
+def min3(a: Int, b: Int, c: Int): Int = min2(min2(a, b), c)
+
+/// Compute Levenshtein edit distance between two strings (case-insensitive ASCII).
+def editDistance(a0: String, b0: String): Int = {
+    let a = toLowerAscii(a0);
+    let b = toLowerAscii(b0);
+    let m = strLen(a);
+    let n = strLen(b);
+    if (m == 0) {
+        n
+    } else if (n == 0) {
+        m
+    } else {
+        let prev = arrayNew(n + 1, 0);
+        let curr = arrayNew(n + 1, 0);
+        let j0 = cellNew(0);
+        while (cellGet(j0) <= n) {
+            arraySet(prev, cellGet(j0), cellGet(j0));
+            cellSet(j0, cellGet(j0) + 1)
+        };
+        let i = cellNew(1);
+        while (cellGet(i) <= m) {
+            let ii = cellGet(i);
+            arraySet(curr, 0, ii);
+            let ca = strByteAt(a, ii - 1);
+            let j = cellNew(1);
+            while (cellGet(j) <= n) {
+                let jj = cellGet(j);
+                let cb = strByteAt(b, jj - 1);
+                let cost = if (ca == cb) 0 else 1;
+                let del = arrayGet(prev, jj) + 1;
+                let ins = arrayGet(curr, jj - 1) + 1;
+                let sub = arrayGet(prev, jj - 1) + cost;
+                arraySet(curr, jj, min3(del, ins, sub));
+                cellSet(j, jj + 1)
+            };
+            let k = cellNew(0);
+            while (cellGet(k) <= n) {
+                arraySet(prev, cellGet(k), arrayGet(curr, cellGet(k)));
+                cellSet(k, cellGet(k) + 1)
+            };
+            cellSet(i, ii + 1)
+        };
+        arrayGet(prev, n)
+    }
+}
+
+def findClosest(query: String, candidates: List String, prefix: String): Option String = {
+    let bestName = cellNew("");
+    let bestDist = cellNew(999999);
+    let cur = cellNew(candidates);
+    let qLower = toLowerAscii(query);
+    while (!listIsEmpty(cellGet(cur))) {
+        match cellGet(cur) {
+            Nil -> (),
+            Cons(cand, rest) -> {
+                cellSet(cur, rest);
+                let d = editDistance(query, cand);
+                let maxD = if (strLen(cand) <= 3 && strLen(query) <= 3) 1 else 2;
+                let isPrefix = strLen(qLower) >= 2 && strStartsWith(toLowerAscii(cand), qLower);
+                let effD = if (isPrefix && d > 1) 1 else d;
+                if (effD <= maxD && effD < cellGet(bestDist)) {
+                    cellSet(bestDist, effD);
+                    cellSet(bestName, cand)
+                } else ()
+            },
+        }
+    };
+    if (cellGet(bestDist) < 999999) Some(prefix + cellGet(bestName)) else None
+}
+
+def allLongNames(cmd: Command): List String = {
+    let out = vecNew();
+    let fc = cellNew(cmd.cmdFlags);
+    while (!listIsEmpty(cellGet(fc))) {
+        match cellGet(fc) {
+            Nil -> (),
+            Cons(f, rest) -> {
+                cellSet(fc, rest);
+                vecPush(out, f.flagName)
+            },
+        }
+    };
+    let oc = cellNew(cmd.cmdOpts);
+    while (!listIsEmpty(cellGet(oc))) {
+        match cellGet(oc) {
+            Nil -> (),
+            Cons(o, rest) -> {
+                cellSet(oc, rest);
+                vecPush(out, o.optName)
+            },
+        }
+    };
+    vecPush(out, "help");
+    match cmd.cmdVersion {
+        Some(_) -> vecPush(out, "version"),
+        None -> (),
+    };
+    vecToList(out)
+}
+
+def suggestLong(cmd: Command, name: String): Option String =
+    findClosest(name, allLongNames(cmd), "--")
+
+def suggestShort(cmd: Command, ch: String): Option String = {
+    let target = toLowerAscii(ch);
+    let fc = cellNew(cmd.cmdFlags);
+    let found = cellNew(None);
+    while (!listIsEmpty(cellGet(fc)) && match cellGet(found) { None -> true, Some(_) -> false }) {
+        match cellGet(fc) {
+            Nil -> (),
+            Cons(f, rest) -> {
+                cellSet(fc, rest);
+                match f.flagShort {
+                    Some(s) if (toLowerAscii(s) == target) -> cellSet(found, Some("-" + s)),
+                    _ -> (),
+                }
+            },
+        }
+    };
+    let oc = cellNew(cmd.cmdOpts);
+    while (!listIsEmpty(cellGet(oc)) && match cellGet(found) { None -> true, Some(_) -> false }) {
+        match cellGet(oc) {
+            Nil -> (),
+            Cons(o, rest) -> {
+                cellSet(oc, rest);
+                match o.optShort {
+                    Some(s) if (toLowerAscii(s) == target) -> cellSet(found, Some("-" + s)),
+                    _ -> (),
+                }
+            },
+        }
+    };
+    match cellGet(found) {
+        Some(x) -> Some(x),
+        None -> {
+            if (target == "h") {
+                Some("-h")
+            } else if (target == "v") {
+                match cmd.cmdVersion {
+                    Some(_) -> Some("-V"),
+                    None -> None,
+                }
+            } else {
+                None
+            }
+        },
+    }
+}
+
+def suggestSubcommand(cmd: Command, name: String): Option String = {
+    let out = vecNew();
+    let sc = cellNew(cmd.cmdSubcommands);
+    while (!listIsEmpty(cellGet(sc))) {
+        match cellGet(sc) {
+            Nil -> (),
+            Cons(sub, rest) -> {
+                cellSet(sc, rest);
+                vecPush(out, sub.cmdName)
+            },
+        }
+    };
+    findClosest(name, vecToList(out), "")
+}
+
+// ============================================================================
+// Value Parsing & Spec Lookups
+// ============================================================================
+
+def valueKindName(kind: ValueKind): String = match kind {
+    ValString -> "String",
+    ValInt -> "Int",
+    ValFloat -> "Float",
+    ValBool -> "Bool",
+}
+
+def parseBoolStrict(raw: String): Result Bool String = {
+    let lo = toLowerAscii(raw);
+    if (lo == "true" || lo == "1" || lo == "yes" || lo == "on") {
+        Ok(true)
+    } else if (lo == "false" || lo == "0" || lo == "no" || lo == "off") {
+        Ok(false)
+    } else {
+        Err("expected one of: true, false, 1, 0, yes, no, on, off")
+    }
+}
+
+def parseTypedValue(kind: ValueKind, raw: String): Result Value String = match kind {
+    ValString -> Ok(VString(raw)),
+    ValInt -> match parseInt(raw) {
+        Ok(v) -> Ok(VInt(v)),
+        Err(e) -> Err(e),
+    },
+    ValFloat -> match parseFloat(raw) {
+        Ok(v) -> Ok(VFloat(v)),
+        Err(e) -> Err(e),
+    },
+    ValBool -> match parseBoolStrict(raw) {
+        Ok(v) -> Ok(VBool(v)),
+        Err(e) -> Err(e),
+    },
+}
+
+def findFlagByLong(flags: List FlagSpec, name: String): Option FlagSpec = match flags {
+    Nil -> None,
+    Cons(f, rest) -> if (f.flagName == name) Some(f) else findFlagByLong(rest, name),
+}
+
+def findFlagByShort(flags: List FlagSpec, ch: String): Option FlagSpec = match flags {
+    Nil -> None,
+    Cons(f, rest) -> match f.flagShort {
+        Some(s) if (s == ch) -> Some(f),
+        _ -> findFlagByShort(rest, ch),
+    },
+}
+
+def findOptByLong(opts: List OptSpec, name: String): Option OptSpec = match opts {
+    Nil -> None,
+    Cons(o, rest) -> if (o.optName == name) Some(o) else findOptByLong(rest, name),
+}
+
+def findOptByShort(opts: List OptSpec, ch: String): Option OptSpec = match opts {
+    Nil -> None,
+    Cons(o, rest) -> match o.optShort {
+        Some(s) if (s == ch) -> Some(o),
+        _ -> findOptByShort(rest, ch),
+    },
+}
+
+def findSubcommand(subs: List Command, name: String): Option Command = match subs {
+    Nil -> None,
+    Cons(s, rest) -> if (s.cmdName == name) Some(s) else findSubcommand(rest, name),
+}
+
+def hasUserLong(cmd: Command, name: String): Bool =
+    match findFlagByLong(cmd.cmdFlags, name) {
+        Some(_) -> true,
+        None -> match findOptByLong(cmd.cmdOpts, name) {
+            Some(_) -> true,
+            None -> false,
+        },
+    }
+
+def hasUserShort(cmd: Command, ch: String): Bool =
+    match findFlagByShort(cmd.cmdFlags, ch) {
+        Some(_) -> true,
+        None -> match findOptByShort(cmd.cmdOpts, ch) {
+            Some(_) -> true,
+            None -> false,
+        },
+    }
+
+def optPlaceholder(o: OptSpec): String = match o.optValueName {
+    Some(v) -> v,
+    None -> toUpperAscii(o.optName),
+}
+
+def isNegativeNumberToken(tok: String): Bool =
+    if (strLen(tok) < 2) {
+        false
+    } else if (strByteAt(tok, 0) != 45) {
+        false
+    } else {
+        let b1 = strByteAt(tok, 1);
+        isDigitByte(b1) || b1 == 46
+    }
+
+// ============================================================================
+// Help & Version Rendering
+// ============================================================================
+
+def pushSpaces(b: StringBuf, count: Int): Void = {
+    let i = cellNew(0);
+    while (cellGet(i) < count) {
+        bufPushByte(b, 32);
+        cellSet(i, cellGet(i) + 1)
+    }
+}
+
+def renderUsageLine(cmd: Command, cmdPath: String): String = match cmd.cmdUsage {
+    Some(u) -> u,
+    None -> {
+        let b = bufNew();
+        bufPushStr(b, cmdPath);
+        bufPushStr(b, " [OPTIONS]");
+        let ac = cellNew(cmd.cmdArgs);
+        while (!listIsEmpty(cellGet(ac))) {
+            match cellGet(ac) {
+                Nil -> (),
+                Cons(a, rest) -> {
+                    cellSet(ac, rest);
+                    let up = toUpperAscii(a.argName);
+                    bufPushStr(b, " ");
+                    if (a.argRequired) {
+                        bufPushStr(b, "<");
+                        bufPushStr(b, up);
+                        bufPushStr(b, ">")
+                    } else {
+                        bufPushStr(b, "[");
+                        bufPushStr(b, up);
+                        bufPushStr(b, "]")
+                    };
+                    if (a.argMultiple) bufPushStr(b, "...") else ()
+                },
+            }
+        };
+        if (!listIsEmpty(cmd.cmdSubcommands)) {
+            if (cmd.cmdSubcommandRequired) {
+                bufPushStr(b, " <COMMAND>")
+            } else {
+                bufPushStr(b, " [COMMAND]")
+            }
+        } else ();
+        bufToString(b)
+    },
+}
+
+def formatRowList(b: StringBuf, rows: List (String, String)): Void = {
+    let maxW = cellNew(0);
+    let c1 = cellNew(rows);
+    while (!listIsEmpty(cellGet(c1))) {
+        match cellGet(c1) {
+            Nil -> (),
+            Cons((left, _), rest) -> {
+                cellSet(c1, rest);
+                if (strLen(left) > cellGet(maxW)) cellSet(maxW, strLen(left)) else ()
+            },
+        }
+    };
+    let c2 = cellNew(rows);
+    while (!listIsEmpty(cellGet(c2))) {
+        match cellGet(c2) {
+            Nil -> (),
+            Cons((left, right), rest) -> {
+                cellSet(c2, rest);
+                bufPushStr(b, "  ");
+                bufPushStr(b, left);
+                if (!strIsEmpty(right)) {
+                    let pad = cellGet(maxW) - strLen(left) + 2;
+                    pushSpaces(b, pad);
+                    bufPushStr(b, right)
+                } else ();
+                bufPushByte(b, 10)
+            },
+        }
+    }
+}
+
+def renderHelpWithPath(cmd: Command, cmdPath: String): String = {
+    let b = bufNew();
+    // Header line: name [version]
+    bufPushStr(b, cmdPath);
+    match cmd.cmdVersion {
+        Some(v) -> {
+            bufPushStr(b, " ");
+            bufPushStr(b, v)
+        },
+        None -> (),
+    };
+    bufPushByte(b, 10);
+    match cmd.cmdAbout {
+        Some(desc) -> {
+            bufPushLine(b, desc)
+        },
+        None -> (),
+    };
+    bufPushByte(b, 10);
+    bufPushStr(b, "Usage: ");
+    bufPushLine(b, renderUsageLine(cmd, cmdPath));
+
+    // Arguments section
+    if (!listIsEmpty(cmd.cmdArgs)) {
+        bufPushByte(b, 10);
+        bufPushLine(b, "Arguments:");
+        let rows = vecNew();
+        let ac = cellNew(cmd.cmdArgs);
+        while (!listIsEmpty(cellGet(ac))) {
+            match cellGet(ac) {
+                Nil -> (),
+                Cons(a, rest) -> {
+                    cellSet(ac, rest);
+                    let up = toUpperAscii(a.argName);
+                    let label0 = if (a.argRequired) "<" + up + ">" else "[" + up + "]";
+                    let label = if (a.argMultiple) label0 + "..." else label0;
+                    let desc = match a.argDefault {
+                        Some(d) ->
+                            if (strIsEmpty(a.argHelp)) {
+                                "[default: " + d + "]"
+                            } else {
+                                a.argHelp + " [default: " + d + "]"
+                            },
+                        None -> a.argHelp,
+                    };
+                    vecPush(rows, (label, desc))
+                },
+            }
+        };
+        formatRowList(b, vecToList(rows))
+    } else ();
+
+    // Options section (flags + options + built-in --help / --version)
+    bufPushByte(b, 10);
+    bufPushLine(b, "Options:");
+    let optRows = vecNew();
+    let fc = cellNew(cmd.cmdFlags);
+    while (!listIsEmpty(cellGet(fc))) {
+        match cellGet(fc) {
+            Nil -> (),
+            Cons(f, rest) -> {
+                cellSet(fc, rest);
+                let left = match f.flagShort {
+                    Some(s) -> "-" + s + ", --" + f.flagName,
+                    None -> "    --" + f.flagName,
+                };
+                vecPush(optRows, (left, f.flagHelp))
+            },
+        }
+    };
+    let oc = cellNew(cmd.cmdOpts);
+    while (!listIsEmpty(cellGet(oc))) {
+        match cellGet(oc) {
+            Nil -> (),
+            Cons(o, rest) -> {
+                cellSet(oc, rest);
+                let ph = optPlaceholder(o);
+                let valPart = if (o.optMultiple) " <" + ph + ">..." else " <" + ph + ">";
+                let left = match o.optShort {
+                    Some(s) -> "-" + s + ", --" + o.optName + valPart,
+                    None -> "    --" + o.optName + valPart,
+                };
+                let desc0 = o.optHelp;
+                let desc = match o.optDefault {
+                    Some(d) ->
+                        if (strIsEmpty(desc0)) {
+                            "[default: " + d + "]"
+                        } else {
+                            desc0 + " [default: " + d + "]"
+                        },
+                    None -> desc0,
+                };
+                vecPush(optRows, (left, desc))
+            },
+        }
+    };
+    if (!hasUserLong(cmd, "help")) {
+        let helpLeft = if (!hasUserShort(cmd, "h")) "-h, --help" else "    --help";
+        vecPush(optRows, (helpLeft, "Print help"))
+    } else ();
+    match cmd.cmdVersion {
+        Some(_) -> {
+            if (!hasUserLong(cmd, "version")) {
+                let verLeft = if (!hasUserShort(cmd, "V")) "-V, --version" else "    --version";
+                vecPush(optRows, (verLeft, "Print version"))
+            } else ()
+        },
+        None -> (),
+    };
+    formatRowList(b, vecToList(optRows));
+
+    // Subcommands section
+    if (!listIsEmpty(cmd.cmdSubcommands)) {
+        bufPushByte(b, 10);
+        bufPushLine(b, "Commands:");
+        let subRows = vecNew();
+        let sc = cellNew(cmd.cmdSubcommands);
+        while (!listIsEmpty(cellGet(sc))) {
+            match cellGet(sc) {
+                Nil -> (),
+                Cons(sub, rest) -> {
+                    cellSet(sc, rest);
+                    let about = match sub.cmdAbout {
+                        Some(d) -> d,
+                        None -> "",
+                    };
+                    vecPush(subRows, (sub.cmdName, about))
+                },
+            }
+        };
+        formatRowList(b, vecToList(subRows))
+    } else ();
+
+    bufToString(b)
+}
+
+/// Render the formatted `--help` text for a command.
+///
+/// ```geisha
+/// use cli.{app, withVersion, withAbout, renderHelp}
+/// use std.str.{strContains}
+///
+/// let h = renderHelp(withAbout(withVersion(app("demo"), "1.0.0"), "Demo CLI"));
+/// if (strContains(h, "Usage: demo [OPTIONS]")) printLn("ok") else printLn("fail")
+/// // expect: ok
+/// ```
+pub def renderHelp(cmd: Command): String =
+    renderHelpWithPath(cmd, cmd.cmdName)
+
+/// Render the formatted `--version` line for a command.
+pub def renderVersion(cmd: Command): String = match cmd.cmdVersion {
+    Some(v) -> cmd.cmdName + " " + v,
+    None -> cmd.cmdName,
+}
+
+// ============================================================================
+// Error Formatting
+// ============================================================================
+
+/// Format a `CliError` into a human-readable diagnostic message with suggestions and usage hint.
+///
+/// ```geisha
+/// use cli.{app, withFlag, flag, parse, formatError}
+/// use std.result.{Err}
+/// use std.str.{strContains}
+///
+/// let cli = withFlag(app("demo"), flag("verbose"));
+/// match parse(cli, ["--verbos"]) {
+///     Err(e) -> if (strContains(formatError(e), "--verbose")) printLn("suggested") else printLn("miss"),
+///     _ -> printLn("unexpected"),
+/// }
+/// // expect: suggested
+/// ```
+pub def formatError(err: CliError): String = {
+    let b = bufNew();
+    match err {
+        UnknownFlag { errFlag, errSuggestion, errUsage } -> {
+            bufPushStr(b, "error: unexpected argument '");
+            bufPushStr(b, errFlag);
+            bufPushLine(b, "' found");
+            match errSuggestion {
+                Some(s) -> {
+                    bufPushStr(b, "\n  tip: a similar argument exists: '");
+                    bufPushStr(b, s);
+                    bufPushLine(b, "'")
+                },
+                None -> (),
+            };
+            bufPushStr(b, "\nUsage: ");
+            bufPushLine(b, errUsage);
+            bufPushStr(b, "\nFor more information, try '--help'.")
+        },
+        FlagTakesNoValue { errFlag, errUsage } -> {
+            bufPushStr(b, "error: flag '");
+            bufPushStr(b, errFlag);
+            bufPushLine(b, "' does not accept a value");
+            bufPushStr(b, "\nUsage: ");
+            bufPushLine(b, errUsage);
+            bufPushStr(b, "\nFor more information, try '--help'.")
+        },
+        MissingOptionValue { errOption, errValueName, errUsage } -> {
+            bufPushStr(b, "error: a value is required for '");
+            bufPushStr(b, errOption);
+            bufPushStr(b, " <");
+            bufPushStr(b, errValueName);
+            bufPushLine(b, ">' but none was supplied");
+            bufPushStr(b, "\nUsage: ");
+            bufPushLine(b, errUsage);
+            bufPushStr(b, "\nFor more information, try '--help'.")
+        },
+        InvalidValue { errTarget, errRaw, errExpected, errDetail, errUsage } -> {
+            bufPushStr(b, "error: invalid ");
+            bufPushStr(b, valueKindName(errExpected));
+            bufPushStr(b, " value '");
+            bufPushStr(b, errRaw);
+            bufPushStr(b, "' for '");
+            bufPushStr(b, errTarget);
+            bufPushStr(b, "'");
+            if (!strIsEmpty(errDetail)) {
+                bufPushStr(b, ": ");
+                bufPushLine(b, errDetail)
+            } else {
+                bufPushByte(b, 10)
+            };
+            bufPushStr(b, "\nUsage: ");
+            bufPushLine(b, errUsage);
+            bufPushStr(b, "\nFor more information, try '--help'.")
+        },
+        MissingRequiredOption { errOption, errUsage } -> {
+            bufPushStr(b, "error: the following required option was not provided: '");
+            bufPushStr(b, errOption);
+            bufPushLine(b, "'");
+            bufPushStr(b, "\nUsage: ");
+            bufPushLine(b, errUsage);
+            bufPushStr(b, "\nFor more information, try '--help'.")
+        },
+        MissingRequiredArg { errArg, errUsage } -> {
+            bufPushStr(b, "error: the following required argument was not provided: '<");
+            bufPushStr(b, toUpperAscii(errArg));
+            bufPushLine(b, ">'");
+            bufPushStr(b, "\nUsage: ");
+            bufPushLine(b, errUsage);
+            bufPushStr(b, "\nFor more information, try '--help'.")
+        },
+        UnexpectedArg { errArg, errUsage } -> {
+            bufPushStr(b, "error: unexpected argument '");
+            bufPushStr(b, errArg);
+            bufPushLine(b, "' found");
+            bufPushStr(b, "\nUsage: ");
+            bufPushLine(b, errUsage);
+            bufPushStr(b, "\nFor more information, try '--help'.")
+        },
+        UnknownSubcommand { errSubcommand, errSuggestion, errUsage } -> {
+            bufPushStr(b, "error: unrecognized subcommand '");
+            bufPushStr(b, errSubcommand);
+            bufPushLine(b, "'");
+            match errSuggestion {
+                Some(s) -> {
+                    bufPushStr(b, "\n  tip: a similar subcommand exists: '");
+                    bufPushStr(b, s);
+                    bufPushLine(b, "'")
+                },
+                None -> (),
+            };
+            bufPushStr(b, "\nUsage: ");
+            bufPushLine(b, errUsage);
+            bufPushStr(b, "\nFor more information, try '--help'.")
+        },
+        MissingSubcommand { errUsage } -> {
+            bufPushLine(b, "error: a subcommand is required but none was provided");
+            bufPushStr(b, "\nUsage: ");
+            bufPushLine(b, errUsage);
+            bufPushStr(b, "\nFor more information, try '--help'.")
+        },
+    };
+    bufToString(b)
+}
+
+// ============================================================================
+// Core Parser
+// ============================================================================
+
+def incrementFlag(flagCounts: StrMap Int, name: String): Void = {
+    let cur = match strMapGet(flagCounts, name) {
+        Some(n) -> n,
+        None -> 0,
+    };
+    strMapInsert(flagCounts, name, cur + 1)
+}
+
+def recordOptValue(
+    valMap: StrMap (List Value),
+    rawMap: StrMap (List String),
+    spec: OptSpec,
+    raw: String,
+    usage: String
+): Result Void CliError =
+    match parseTypedValue(spec.optKind, raw) {
+        Err(detail) -> Err(InvalidValue {
+            errTarget: "--" + spec.optName,
+            errRaw: raw,
+            errExpected: spec.optKind,
+            errDetail: detail,
+            errUsage: usage,
+        }),
+        Ok(val) -> {
+            if (spec.optMultiple) {
+                let prevVals = match strMapGet(valMap, spec.optName) { Some(xs) -> xs, None -> [] };
+                let prevRaws = match strMapGet(rawMap, spec.optName) { Some(xs) -> xs, None -> [] };
+                strMapInsert(valMap, spec.optName, listAppend(prevVals, [val]));
+                strMapInsert(rawMap, spec.optName, listAppend(prevRaws, [raw]))
+            } else {
+                strMapInsert(valMap, spec.optName, [val]);
+                strMapInsert(rawMap, spec.optName, [raw])
+            };
+            Ok(())
+        },
+    }
+
+def listToVec(xs: List String): Vec String = {
+    let v = vecNew();
+    let cur = cellNew(xs);
+    while (!listIsEmpty(cellGet(cur))) {
+        match cellGet(cur) {
+            Nil -> (),
+            Cons(h, t) -> {
+                vecPush(v, h);
+                cellSet(cur, t)
+            },
+        }
+    };
+    v
+}
+
+def sliceVecToList(v: Vec String, startIdx: Int): List String = {
+    let out = vecNew();
+    let i = cellNew(startIdx);
+    let n = vecLen(v);
+    while (cellGet(i) < n) {
+        vecPush(out, vecGetOr(v, cellGet(i), ""));
+        cellSet(i, cellGet(i) + 1)
+    };
+    vecToList(out)
+}
+
+def parseWithPath(cmd: Command, argv: List String, cmdPath: String): Result ParseOutcome CliError = {
+    let usage = renderUsageLine(cmd, cmdPath);
+    let toks = listToVec(argv);
+    let nToks = vecLen(toks);
+    let idx = cellNew(0);
+    let afterDoubleDash = cellNew(false);
+
+    let flagCounts: StrMap Int = strMapNew();
+    let valMap: StrMap (List Value) = strMapNew();
+    let rawMap: StrMap (List String) = strMapNew();
+    let posVec: Vec String = vecNew();
+    let subMatch: Cell (Option (String, Matches)) = cellNew(None);
+    let earlyOut: Cell (Option (Result ParseOutcome CliError)) = cellNew(None);
+
+    while (cellGet(idx) < nToks && match cellGet(earlyOut) { None -> true, Some(_) -> false }) {
+        let i = cellGet(idx);
+        let tok = vecGetOr(toks, i, "");
+        cellSet(idx, i + 1);
+
+        if (cellGet(afterDoubleDash)) {
+            vecPush(posVec, tok)
+        } else if (tok == "--") {
+            cellSet(afterDoubleDash, true)
+        } else if (strStartsWith(tok, "--") && strLen(tok) > 2) {
+            // Long flag or option
+            let (name, inlineVal) = match strIndexOfByte(tok, 61, 2) {
+                Some(eqPos) -> (strSlice(tok, 2, eqPos), Some(strSlice(tok, eqPos + 1, strLen(tok)))),
+                None -> (strSlice(tok, 2, strLen(tok)), None),
+            };
+            if (name == "help" && !hasUserLong(cmd, "help")) {
+                match inlineVal {
+                    Some(_) -> cellSet(earlyOut, Some(Err(FlagTakesNoValue { errFlag: "--help", errUsage: usage }))),
+                    None -> cellSet(earlyOut, Some(Ok(ShowHelp(renderHelpWithPath(cmd, cmdPath))))),
+                }
+            } else if (name == "version" && !hasUserLong(cmd, "version") && match cmd.cmdVersion { Some(_) -> true, None -> false }) {
+                match inlineVal {
+                    Some(_) -> cellSet(earlyOut, Some(Err(FlagTakesNoValue { errFlag: "--version", errUsage: usage }))),
+                    None -> cellSet(earlyOut, Some(Ok(ShowVersion(renderVersion(cmd))))),
+                }
+            } else {
+                match findFlagByLong(cmd.cmdFlags, name) {
+                    Some(f) -> match inlineVal {
+                        Some(_) -> cellSet(earlyOut, Some(Err(FlagTakesNoValue { errFlag: "--" + f.flagName, errUsage: usage }))),
+                        None -> incrementFlag(flagCounts, f.flagName),
+                    },
+                    None -> match findOptByLong(cmd.cmdOpts, name) {
+                        Some(o) -> {
+                            let rawOpt = match inlineVal {
+                                Some(v) -> Some(v),
+                                None ->
+                                    if (cellGet(idx) < nToks) {
+                                        let v = vecGetOr(toks, cellGet(idx), "");
+                                        cellSet(idx, cellGet(idx) + 1);
+                                        Some(v)
+                                    } else {
+                                        None
+                                    },
+                            };
+                            match rawOpt {
+                                None -> cellSet(earlyOut, Some(Err(MissingOptionValue {
+                                    errOption: "--" + o.optName,
+                                    errValueName: optPlaceholder(o),
+                                    errUsage: usage,
+                                }))),
+                                Some(raw) -> match recordOptValue(valMap, rawMap, o, raw, usage) {
+                                    Ok(_) -> (),
+                                    Err(e) -> cellSet(earlyOut, Some(Err(e))),
+                                },
+                            }
+                        },
+                        None -> cellSet(earlyOut, Some(Err(UnknownFlag {
+                            errFlag: "--" + name,
+                            errSuggestion: suggestLong(cmd, name),
+                            errUsage: usage,
+                        }))),
+                    },
+                }
+            }
+        } else if (strStartsWith(tok, "-") && strLen(tok) > 1) {
+            // Short flag(s) or short option (unless it's a negative number and not a registered short flag)
+            let firstCh = strSlice(tok, 1, 2);
+            if (isNegativeNumberToken(tok) && !hasUserShort(cmd, firstCh)) {
+                vecPush(posVec, tok)
+            } else {
+                let j = cellNew(1);
+                let tLen = strLen(tok);
+                let stopCluster = cellNew(false);
+                while (cellGet(j) < tLen && !cellGet(stopCluster) && match cellGet(earlyOut) { None -> true, Some(_) -> false }) {
+                    let jj = cellGet(j);
+                    let ch = strSlice(tok, jj, jj + 1);
+                    cellSet(j, jj + 1);
+                    if (ch == "h" && !hasUserShort(cmd, "h")) {
+                        cellSet(earlyOut, Some(Ok(ShowHelp(renderHelpWithPath(cmd, cmdPath)))))
+                    } else if (ch == "V" && !hasUserShort(cmd, "V") && match cmd.cmdVersion { Some(_) -> true, None -> false }) {
+                        cellSet(earlyOut, Some(Ok(ShowVersion(renderVersion(cmd)))))
+                    } else {
+                        match findFlagByShort(cmd.cmdFlags, ch) {
+                            Some(f) -> incrementFlag(flagCounts, f.flagName),
+                            None -> match findOptByShort(cmd.cmdOpts, ch) {
+                                Some(o) -> {
+                                    cellSet(stopCluster, true);
+                                    let rawOpt = if (jj + 1 < tLen) {
+                                        let rem = strSlice(tok, jj + 1, tLen);
+                                        if (strStartsWith(rem, "=")) {
+                                            Some(strSlice(rem, 1, strLen(rem)))
+                                        } else {
+                                            Some(rem)
+                                        }
+                                    } else if (cellGet(idx) < nToks) {
+                                        let v = vecGetOr(toks, cellGet(idx), "");
+                                        cellSet(idx, cellGet(idx) + 1);
+                                        Some(v)
+                                    } else {
+                                        None
+                                    };
+                                    match rawOpt {
+                                        None -> cellSet(earlyOut, Some(Err(MissingOptionValue {
+                                            errOption: "-" + ch,
+                                            errValueName: optPlaceholder(o),
+                                            errUsage: usage,
+                                        }))),
+                                        Some(raw) -> match recordOptValue(valMap, rawMap, o, raw, usage) {
+                                            Ok(_) -> (),
+                                            Err(e) -> cellSet(earlyOut, Some(Err(e))),
+                                        },
+                                    }
+                                },
+                                None -> cellSet(earlyOut, Some(Err(UnknownFlag {
+                                    errFlag: "-" + ch,
+                                    errSuggestion: suggestShort(cmd, ch),
+                                    errUsage: usage,
+                                }))),
+                            },
+                        }
+                    }
+                }
+            }
+        } else {
+            // Non-flag token: check subcommands first if no positionals have been collected yet
+            if (!listIsEmpty(cmd.cmdSubcommands) && vecLen(posVec) == 0) {
+                match findSubcommand(cmd.cmdSubcommands, tok) {
+                    Some(sub) -> {
+                        let subArgv = sliceVecToList(toks, cellGet(idx));
+                        cellSet(idx, nToks);
+                        match parseWithPath(sub, subArgv, cmdPath + " " + sub.cmdName) {
+                            Ok(Parsed(sm)) -> cellSet(subMatch, Some((sub.cmdName, sm))),
+                            Ok(ShowHelp(h)) -> cellSet(earlyOut, Some(Ok(ShowHelp(h)))),
+                            Ok(ShowVersion(v)) -> cellSet(earlyOut, Some(Ok(ShowVersion(v)))),
+                            Err(e) -> cellSet(earlyOut, Some(Err(e))),
+                        }
+                    },
+                    None -> {
+                        if (listIsEmpty(cmd.cmdArgs)) {
+                            cellSet(earlyOut, Some(Err(UnknownSubcommand {
+                                errSubcommand: tok,
+                                errSuggestion: suggestSubcommand(cmd, tok),
+                                errUsage: usage,
+                            })))
+                        } else {
+                            vecPush(posVec, tok)
+                        }
+                    },
+                }
+            } else {
+                vecPush(posVec, tok)
+            }
+        }
+    };
+
+    match cellGet(earlyOut) {
+        Some(res) -> res,
+        None -> {
+            // Validate required subcommand
+            if (cmd.cmdSubcommandRequired && match cellGet(subMatch) { None -> true, Some(_) -> false }) {
+                Err(MissingSubcommand { errUsage: usage })
+            } else {
+                // Apply option defaults & check required options
+                let optErr: Cell (Option CliError) = cellNew(None);
+                let oc = cellNew(cmd.cmdOpts);
+                while (!listIsEmpty(cellGet(oc)) && match cellGet(optErr) { None -> true, Some(_) -> false }) {
+                    match cellGet(oc) {
+                        Nil -> (),
+                        Cons(o, rest) -> {
+                            cellSet(oc, rest);
+                            match strMapGet(valMap, o.optName) {
+                                Some(_) -> (),
+                                None -> match o.optDefault {
+                                    Some(defStr) -> match recordOptValue(valMap, rawMap, o, defStr, usage) {
+                                        Ok(_) -> (),
+                                        Err(e) -> cellSet(optErr, Some(e)),
+                                    },
+                                    None -> if (o.optRequired) {
+                                        cellSet(optErr, Some(MissingRequiredOption {
+                                            errOption: "--" + o.optName,
+                                            errUsage: usage,
+                                        }))
+                                    } else (),
+                                },
+                            }
+                        },
+                    }
+                };
+
+                match cellGet(optErr) {
+                    Some(e) -> Err(e),
+                    None -> {
+                        // Bind positional arguments
+                        let posErr: Cell (Option CliError) = cellNew(None);
+                        let pIdx = cellNew(0);
+                        let nPos = vecLen(posVec);
+                        let ac = cellNew(cmd.cmdArgs);
+                        while (!listIsEmpty(cellGet(ac)) && match cellGet(posErr) { None -> true, Some(_) -> false }) {
+                            match cellGet(ac) {
+                                Nil -> (),
+                                Cons(a, rest) -> {
+                                    cellSet(ac, rest);
+                                    if (a.argMultiple) {
+                                        if (cellGet(pIdx) < nPos) {
+                                            let vs = vecNew();
+                                            let rs = vecNew();
+                                            while (cellGet(pIdx) < nPos && match cellGet(posErr) { None -> true, Some(_) -> false }) {
+                                                let raw = vecGetOr(posVec, cellGet(pIdx), "");
+                                                cellSet(pIdx, cellGet(pIdx) + 1);
+                                                match parseTypedValue(a.argKind, raw) {
+                                                    Ok(v) -> {
+                                                        vecPush(vs, v);
+                                                        vecPush(rs, raw)
+                                                    },
+                                                    Err(detail) -> cellSet(posErr, Some(InvalidValue {
+                                                        errTarget: "<" + toUpperAscii(a.argName) + ">",
+                                                        errRaw: raw,
+                                                        errExpected: a.argKind,
+                                                        errDetail: detail,
+                                                        errUsage: usage,
+                                                    })),
+                                                }
+                                            };
+                                            strMapInsert(valMap, a.argName, vecToList(vs));
+                                            strMapInsert(rawMap, a.argName, vecToList(rs))
+                                        } else {
+                                            match a.argDefault {
+                                                Some(defStr) -> match parseTypedValue(a.argKind, defStr) {
+                                                    Ok(v) -> {
+                                                        strMapInsert(valMap, a.argName, [v]);
+                                                        strMapInsert(rawMap, a.argName, [defStr])
+                                                    },
+                                                    Err(detail) -> cellSet(posErr, Some(InvalidValue {
+                                                        errTarget: "<" + toUpperAscii(a.argName) + ">",
+                                                        errRaw: defStr,
+                                                        errExpected: a.argKind,
+                                                        errDetail: detail,
+                                                        errUsage: usage,
+                                                    })),
+                                                },
+                                                None -> if (a.argRequired) {
+                                                    cellSet(posErr, Some(MissingRequiredArg {
+                                                        errArg: a.argName,
+                                                        errUsage: usage,
+                                                    }))
+                                                } else (),
+                                            }
+                                        }
+                                    } else {
+                                        if (cellGet(pIdx) < nPos) {
+                                            let raw = vecGetOr(posVec, cellGet(pIdx), "");
+                                            cellSet(pIdx, cellGet(pIdx) + 1);
+                                            match parseTypedValue(a.argKind, raw) {
+                                                Ok(v) -> {
+                                                    strMapInsert(valMap, a.argName, [v]);
+                                                    strMapInsert(rawMap, a.argName, [raw])
+                                                },
+                                                Err(detail) -> cellSet(posErr, Some(InvalidValue {
+                                                    errTarget: "<" + toUpperAscii(a.argName) + ">",
+                                                    errRaw: raw,
+                                                    errExpected: a.argKind,
+                                                    errDetail: detail,
+                                                    errUsage: usage,
+                                                })),
+                                            }
+                                        } else {
+                                            match a.argDefault {
+                                                Some(defStr) -> match parseTypedValue(a.argKind, defStr) {
+                                                    Ok(v) -> {
+                                                        strMapInsert(valMap, a.argName, [v]);
+                                                        strMapInsert(rawMap, a.argName, [defStr])
+                                                    },
+                                                    Err(detail) -> cellSet(posErr, Some(InvalidValue {
+                                                        errTarget: "<" + toUpperAscii(a.argName) + ">",
+                                                        errRaw: defStr,
+                                                        errExpected: a.argKind,
+                                                        errDetail: detail,
+                                                        errUsage: usage,
+                                                    })),
+                                                },
+                                                None -> if (a.argRequired) {
+                                                    cellSet(posErr, Some(MissingRequiredArg {
+                                                        errArg: a.argName,
+                                                        errUsage: usage,
+                                                    }))
+                                                } else (),
+                                            }
+                                        }
+                                    }
+                                },
+                            }
+                        };
+
+                        match cellGet(posErr) {
+                            Some(e) -> Err(e),
+                            None ->
+                                if (cellGet(pIdx) < nPos) {
+                                    Err(UnexpectedArg {
+                                        errArg: vecGetOr(posVec, cellGet(pIdx), ""),
+                                        errUsage: usage,
+                                    })
+                                } else {
+                                    Ok(Parsed(MkMatches {
+                                        matchCmd: cmd.cmdName,
+                                        matchFlags: flagCounts,
+                                        matchValues: valMap,
+                                        matchRaws: rawMap,
+                                        matchSub: cellGet(subMatch),
+                                    }))
+                                },
+                        }
+                    },
+                }
+            }
+        },
+    }
+}
+
+/// Parse an explicit argument list `argv` (excluding `argv[0]`) against `cmd`.
+///
+/// ```geisha
+/// use cli.{app, withOpt, intOpt, optShort, optDefault, parse, Parsed, getInt}
+/// use std.result.{Ok}
+/// use std.option.{Some, None}
+/// use std.str.{intToStr}
+///
+/// let cli = withOpt(app("srv"), optDefault(optShort(intOpt("port"), "p"), "8080"));
+/// match parse(cli, ["-p", "3000"]) {
+///     Ok(Parsed(m)) -> match getInt(m, "port") {
+///         Some(p) -> printLn(intToStr(p)),
+///         None -> printLn("none"),
+///     },
+///     _ -> printLn("err"),
+/// }
+/// // expect: 3000
+/// ```
+pub def parse(cmd: Command, argv: List String): Result ParseOutcome CliError =
+    parseWithPath(cmd, argv, cmd.cmdName)
+
+/// Parse the current process's command-line arguments (`sys.env.args()`, skipping `argv[0]`).
+pub def parseEnv(cmd: Command): Result ParseOutcome CliError = {
+    let rawArgs = match args() {
+        Nil -> [],
+        Cons(_, rest) -> rest,
+    };
+    parse(cmd, rawArgs)
+}
+
+/// Parse `sys.env.args()` and either return `Matches`, print help/version and exit `0`,
+/// or print the formatted diagnostic to stderr and exit `2`.
+pub def runOrExit(cmd: Command): Matches =
+    match parseEnv(cmd) {
+        Ok(Parsed(m)) -> m,
+        Ok(ShowHelp(h)) -> {
+            printLn(h);
+            exit(0);
+            MkMatches {
+                matchCmd: cmd.cmdName,
+                matchFlags: strMapNew(),
+                matchValues: strMapNew(),
+                matchRaws: strMapNew(),
+                matchSub: None,
+            }
+        },
+        Ok(ShowVersion(v)) -> {
+            printLn(v);
+            exit(0);
+            MkMatches {
+                matchCmd: cmd.cmdName,
+                matchFlags: strMapNew(),
+                matchValues: strMapNew(),
+                matchRaws: strMapNew(),
+                matchSub: None,
+            }
+        },
+        Err(e) -> {
+            eprintLn(formatError(e));
+            exit(2);
+            MkMatches {
+                matchCmd: cmd.cmdName,
+                matchFlags: strMapNew(),
+                matchValues: strMapNew(),
+                matchRaws: strMapNew(),
+                matchSub: None,
+            }
+        },
+    }
+
+// ============================================================================
+// Matches Accessors
+// ============================================================================
+
+def lastOfList(xs: List a): Option a = match xs {
+    Nil -> None,
+    Cons(h, Nil) -> Some(h),
+    Cons(_, t) -> lastOfList(t),
+}
+
+/// Return the name of the matched command.
+pub def matchCommand(m: Matches): String = m.matchCmd
+
+/// Return `true` if boolean flag `name` was passed at least once.
+pub def getFlag(m: Matches, name: String): Bool = getFlagCount(m, name) > 0
+
+/// Return how many times boolean flag `name` was passed (e.g. `-vvv` returns `3`).
+pub def getFlagCount(m: Matches, name: String): Int =
+    match strMapGet(m.matchFlags, name) {
+        Some(n) -> n,
+        None -> 0,
+    }
+
+/// Return the raw string value of option or positional argument `name` (last value if repeated).
+pub def getRaw(m: Matches, name: String): Option String =
+    match strMapGet(m.matchRaws, name) {
+        Some(xs) -> lastOfList(xs),
+        None -> None,
+    }
+
+/// Return all raw string values of a repeatable option or variadic positional argument `name`.
+pub def getRawAll(m: Matches, name: String): List String =
+    match strMapGet(m.matchRaws, name) {
+        Some(xs) -> xs,
+        None -> [],
+    }
+
+/// Return the parsed `String` value of option or positional argument `name`.
+pub def getString(m: Matches, name: String): Option String =
+    match strMapGet(m.matchValues, name) {
+        Some(xs) -> match lastOfList(xs) {
+            Some(VString(s)) -> Some(s),
+            _ -> None,
+        },
+        None -> None,
+    }
+
+/// Return the parsed `Int` value of option or positional argument `name`.
+pub def getInt(m: Matches, name: String): Option Int =
+    match strMapGet(m.matchValues, name) {
+        Some(xs) -> match lastOfList(xs) {
+            Some(VInt(v)) -> Some(v),
+            _ -> None,
+        },
+        None -> None,
+    }
+
+/// Return the parsed `Float` value of option or positional argument `name`.
+pub def getFloat(m: Matches, name: String): Option Float =
+    match strMapGet(m.matchValues, name) {
+        Some(xs) -> match lastOfList(xs) {
+            Some(VFloat(v)) -> Some(v),
+            _ -> None,
+        },
+        None -> None,
+    }
+
+/// Return the parsed `Bool` value of option or positional argument `name`.
+pub def getBool(m: Matches, name: String): Option Bool =
+    match strMapGet(m.matchValues, name) {
+        Some(xs) -> match lastOfList(xs) {
+            Some(VBool(v)) -> Some(v),
+            _ -> None,
+        },
+        None -> None,
+    }
+
+/// Return all parsed `String` values of option or positional argument `name` in order.
+pub def getStrings(m: Matches, name: String): List String =
+    match strMapGet(m.matchValues, name) {
+        None -> [],
+        Some(xs) -> {
+            let out = vecNew();
+            let cur = cellNew(xs);
+            while (!listIsEmpty(cellGet(cur))) {
+                match cellGet(cur) {
+                    Nil -> (),
+                    Cons(VString(s), rest) -> {
+                        cellSet(cur, rest);
+                        vecPush(out, s)
+                    },
+                    Cons(_, rest) -> cellSet(cur, rest),
+                }
+            };
+            vecToList(out)
+        },
+    }
+
+/// Return all parsed `Int` values of option or positional argument `name` in order.
+pub def getInts(m: Matches, name: String): List Int =
+    match strMapGet(m.matchValues, name) {
+        None -> [],
+        Some(xs) -> {
+            let out = vecNew();
+            let cur = cellNew(xs);
+            while (!listIsEmpty(cellGet(cur))) {
+                match cellGet(cur) {
+                    Nil -> (),
+                    Cons(VInt(v), rest) -> {
+                        cellSet(cur, rest);
+                        vecPush(out, v)
+                    },
+                    Cons(_, rest) -> cellSet(cur, rest),
+                }
+            };
+            vecToList(out)
+        },
+    }
+
+/// Return all parsed `Float` values of option or positional argument `name` in order.
+pub def getFloats(m: Matches, name: String): List Float =
+    match strMapGet(m.matchValues, name) {
+        None -> [],
+        Some(xs) -> {
+            let out = vecNew();
+            let cur = cellNew(xs);
+            while (!listIsEmpty(cellGet(cur))) {
+                match cellGet(cur) {
+                    Nil -> (),
+                    Cons(VFloat(v), rest) -> {
+                        cellSet(cur, rest);
+                        vecPush(out, v)
+                    },
+                    Cons(_, rest) -> cellSet(cur, rest),
+                }
+            };
+            vecToList(out)
+        },
+    }
+
+/// Return all parsed `Bool` values of option or positional argument `name` in order.
+pub def getBools(m: Matches, name: String): List Bool =
+    match strMapGet(m.matchValues, name) {
+        None -> [],
+        Some(xs) -> {
+            let out = vecNew();
+            let cur = cellNew(xs);
+            while (!listIsEmpty(cellGet(cur))) {
+                match cellGet(cur) {
+                    Nil -> (),
+                    Cons(VBool(v), rest) -> {
+                        cellSet(cur, rest);
+                        vecPush(out, v)
+                    },
+                    Cons(_, rest) -> cellSet(cur, rest),
+                }
+            };
+            vecToList(out)
+        },
+    }
+
+/// Return the matched subcommand name and its `Matches`, if a subcommand was invoked.
+pub def getSubcommand(m: Matches): Option (String, Matches) = m.matchSub
+
+/// Return the matched subcommand name, if any.
+pub def subcommandName(m: Matches): Option String = match m.matchSub {
+    Some((name, _)) -> Some(name),
+    None -> None,
+}
+
+/// Return the matched subcommand's `Matches`, if any.
+pub def subcommandMatches(m: Matches): Option Matches = match m.matchSub {
+    Some((_, sm)) -> Some(sm),
+    None -> None,
+}

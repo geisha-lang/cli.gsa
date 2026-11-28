@@ -1,0 +1,399 @@
+use cli.{
+    App, Command, Matches, ParseOutcome, CliError, ValueKind,
+    Parsed, ShowHelp, ShowVersion,
+    ValString, ValInt, ValFloat, ValBool,
+    UnknownFlag, FlagTakesNoValue, MissingOptionValue, InvalidValue,
+    MissingRequiredOption, MissingRequiredArg, UnexpectedArg,
+    UnknownSubcommand, MissingSubcommand,
+    app, command, withVersion, withAbout, withUsage, withSubcommandRequired,
+    withFlag, withOpt, withArg, withSubcommand,
+    flag, flagShort, flagHelp,
+    opt, stringOpt, intOpt, floatOpt, boolOpt,
+    optKind, optShort, optValueName, optDefault, optRequired, optMultiple, optHelp,
+    arg, argKind, argRequired, argDefault, argMultiple, argHelp,
+    parse, renderHelp, renderVersion, formatError,
+    matchCommand, getFlag, getFlagCount, getRaw, getRawAll,
+    getString, getInt, getFloat, getBool,
+    getStrings, getInts, getFloats, getBools,
+    getSubcommand, subcommandName, subcommandMatches
+}
+use std.option.{Option, Some, None}
+use std.result.{Result, Ok, Err}
+use std.str.{intToStr, floatToStr, boolToStr, strContains, strJoin}
+use std.list.{listLen, listMap}
+use sys.io.{eprintLn}
+use sys.proc.{exit}
+
+def assertEq(name: String, expected: String, actual: String): Void =
+    if (expected != actual) {
+        eprintLn("FAIL [" + name + "]: expected '" + expected + "', got '" + actual + "'");
+        exit(1)
+    } else ()
+
+def assertTrue(name: String, cond: Bool): Void =
+    if (!cond) {
+        eprintLn("FAIL [" + name + "]: expected true");
+        exit(1)
+    } else ()
+
+def mustParse(name: String, cmd: Command, argv: List String): Matches =
+    match parse(cmd, argv) {
+        Ok(Parsed(m)) -> m,
+        Ok(ShowHelp(_)) -> {
+            eprintLn("FAIL [" + name + "]: unexpected ShowHelp");
+            exit(1);
+            mustParse(name, cmd, [])
+        },
+        Ok(ShowVersion(_)) -> {
+            eprintLn("FAIL [" + name + "]: unexpected ShowVersion");
+            exit(1);
+            mustParse(name, cmd, [])
+        },
+        Err(e) -> {
+            eprintLn("FAIL [" + name + "]: unexpected error: " + formatError(e));
+            exit(1);
+            mustParse(name, cmd, [])
+        },
+    }
+
+def buildDemoApp(): App = {
+    let buildCmd = withArg(
+        withOpt(
+            withFlag(
+                withAbout(command("build"), "Build the project"),
+                flagHelp(flagShort(flag("release"), "r"), "Build in release mode")
+            ),
+            optHelp(optDefault(optShort(intOpt("jobs"), "j"), "4"), "Parallel jobs")
+        ),
+        argHelp(arg("target"), "Optional build target")
+    );
+
+    let addRemoteCmd = withArg(
+        withArg(
+            withAbout(command("add"), "Add a new remote"),
+            argHelp(argRequired(arg("name")), "Remote name")
+        ),
+        argHelp(argRequired(arg("url")), "Remote URL")
+    );
+    let remoteCmd = withSubcommand(
+        withSubcommandRequired(withAbout(command("remote"), "Manage remotes"), true),
+        addRemoteCmd
+    );
+
+    let a0 = withAbout(withVersion(app("myapp"), "0.1.0"), "Declarative CLI test app");
+    let a1 = withFlag(a0, flagHelp(flagShort(flag("verbose"), "v"), "Verbose logging"));
+    let a2 = withFlag(a1, flagHelp(flagShort(flag("all"), "a"), "Include hidden items"));
+    let a3 = withFlag(a2, flagHelp(flagShort(flag("color"), "c"), "Enable color output"));
+    let a4 = withOpt(a3, optHelp(optDefault(optValueName(optShort(intOpt("port"), "p"), "PORT"), "8080"), "Listen port"));
+    let a5 = withOpt(a4, optHelp(optDefault(optShort(floatOpt("rate"), "R"), "1.5"), "Sample rate"));
+    let a6 = withOpt(a5, optHelp(optDefault(boolOpt("tls"), "false"), "Enable TLS"));
+    let a7 = withOpt(a6, optHelp(optMultiple(optShort(stringOpt("header"), "H")), "Extra HTTP header"));
+    let a8 = withSubcommand(a7, buildCmd);
+    withSubcommand(a8, remoteCmd)
+}
+
+def main(): Void = {
+    let demo = buildDemoApp();
+
+    // 1. Boolean flags & combined short clusters (-vac, -vvv)
+    let m1 = mustParse("flags_combined", demo, ["-vac", "--verbose"]);
+    assertEq("cmd_name", "myapp", matchCommand(m1));
+    assertTrue("flag_v", getFlag(m1, "verbose"));
+    assertEq("flag_v_count", "2", intToStr(getFlagCount(m1, "verbose")));
+    assertTrue("flag_a", getFlag(m1, "all"));
+    assertTrue("flag_c", getFlag(m1, "color"));
+
+    let m1b = mustParse("flags_repeat_short", demo, ["-vvv"]);
+    assertEq("flag_vvv_count", "3", intToStr(getFlagCount(m1b, "verbose")));
+
+    // 2. Typed options (String / Int / Float / Bool), defaults, = syntax, short attached
+    let m2 = mustParse("defaults", demo, []);
+    assertEq("default_port", "8080", match getInt(m2, "port") { Some(v) -> intToStr(v), None -> "NONE" });
+    assertEq("default_rate", "1.5", match getFloat(m2, "rate") { Some(v) -> floatToStr(v), None -> "NONE" });
+    assertEq("default_tls", "false", match getBool(m2, "tls") { Some(v) -> boolToStr(v), None -> "NONE" });
+
+    let m3 = mustParse("opts_all_forms", demo, [
+        "--port=9090", "-R", "0.25", "--tls", "yes",
+        "-H", "X-A: 1", "--header=X-B: 2", "-HX-C: 3"
+    ]);
+    assertEq("port_eq", "9090", match getInt(m3, "port") { Some(v) -> intToStr(v), None -> "NONE" });
+    assertEq("rate_val", "0.25", match getFloat(m3, "rate") { Some(v) -> floatToStr(v), None -> "NONE" });
+    assertEq("tls_yes", "true", match getBool(m3, "tls") { Some(v) -> boolToStr(v), None -> "NONE" });
+    assertEq("headers_all", "X-A: 1|X-B: 2|X-C: 3", strJoin(getStrings(m3, "header"), "|"));
+    assertEq("headers_last", "X-C: 3", match getString(m3, "header") { Some(s) -> s, None -> "NONE" });
+
+    // Combined short cluster ending with value-taking option (-ap3000 and -ap 4000)
+    let m3b = mustParse("short_cluster_opt_attached", demo, ["-ap3000"]);
+    assertTrue("cluster_a", getFlag(m3b, "all"));
+    assertEq("cluster_p_attached", "3000", match getInt(m3b, "port") { Some(v) -> intToStr(v), None -> "NONE" });
+
+    let m3c = mustParse("short_cluster_opt_next", demo, ["-cp", "4000"]);
+    assertTrue("cluster_c", getFlag(m3c, "color"));
+    assertEq("cluster_p_next", "4000", match getInt(m3c, "port") { Some(v) -> intToStr(v), None -> "NONE" });
+
+    // Negative number as option value
+    let m3d = mustParse("neg_opt_val", demo, ["--port", "-42"]);
+    assertEq("neg_port", "-42", match getInt(m3d, "port") { Some(v) -> intToStr(v), None -> "NONE" });
+
+    // 3. Required/optional/variadic positional arguments & `--` terminator
+    let cpApp = withArg(
+        withArg(
+            withOpt(
+                withFlag(app("copy"), flagShort(flag("force"), "f")),
+                optRequired(optShort(stringOpt("mode"), "m"))
+            ),
+            argRequired(arg("src"))
+        ),
+        argMultiple(arg("rest"))
+    );
+    let m4 = mustParse("pos_and_terminator", cpApp, ["-m", "0644", "-f", "--", "--not-a-flag", "-x", "dest"]);
+    assertTrue("cp_force", getFlag(m4, "force"));
+    assertEq("cp_mode", "0644", match getString(m4, "mode") { Some(s) -> s, None -> "" });
+    assertEq("cp_src", "--not-a-flag", match getString(m4, "src") { Some(s) -> s, None -> "" });
+    assertEq("cp_rest", "-x|dest", strJoin(getStrings(m4, "rest"), "|"));
+
+    // Typed positional arguments (Int / Float / Bool) + negative number positional
+    let calcApp = withArg(
+        withArg(
+            withArg(app("calc"), argKind(argRequired(arg("x")), ValInt)),
+            argKind(argDefault(arg("scale"), "2.5"), ValFloat)
+        ),
+        argKind(argDefault(arg("round"), "on"), ValBool)
+    );
+    let mCalc = mustParse("typed_pos", calcApp, ["-10"]);
+    assertEq("calc_x", "-10", match getInt(mCalc, "x") { Some(v) -> intToStr(v), None -> "" });
+    assertEq("calc_scale", "2.5", match getFloat(mCalc, "scale") { Some(v) -> floatToStr(v), None -> "" });
+    assertEq("calc_round", "true", match getBool(mCalc, "round") { Some(v) -> boolToStr(v), None -> "" });
+
+    // Multi-value Int option
+    let multiIntApp = withOpt(app("sum"), optMultiple(optShort(intOpt("num"), "n")));
+    let mInts = mustParse("multi_int", multiIntApp, ["-n", "10", "--num=20", "-n30"]);
+    assertEq("multi_int_vals", "10,20,30", strJoin(listMap(getInts(mInts, "num"), intToStr), ","));
+
+    // 4. Subcommands & nested subcommands
+    let mSub = mustParse("sub_build", demo, ["-v", "build", "-r", "-j", "8", "native"]);
+    assertTrue("parent_verbose", getFlag(mSub, "verbose"));
+    assertEq("sub_name", "build", match subcommandName(mSub) { Some(s) -> s, None -> "NONE" });
+    match subcommandMatches(mSub) {
+        None -> { eprintLn("FAIL [sub_build]: missing subcommand matches"); exit(1) },
+        Some(bm) -> {
+            assertTrue("build_release", getFlag(bm, "release"));
+            assertEq("build_jobs", "8", match getInt(bm, "jobs") { Some(v) -> intToStr(v), None -> "" });
+            assertEq("build_target", "native", match getString(bm, "target") { Some(s) -> s, None -> "" })
+        },
+    };
+
+    let mNested = mustParse("sub_nested", demo, ["remote", "add", "origin", "https://example.com/repo.git"]);
+    assertEq("nested_l1", "remote", match subcommandName(mNested) { Some(s) -> s, None -> "" });
+    match subcommandMatches(mNested) {
+        None -> { eprintLn("FAIL [sub_nested]: missing remote"); exit(1) },
+        Some(rm) -> {
+            assertEq("nested_l2", "add", match subcommandName(rm) { Some(s) -> s, None -> "" });
+            match subcommandMatches(rm) {
+                None -> { eprintLn("FAIL [sub_nested]: missing add"); exit(1) },
+                Some(am) -> {
+                    assertEq("remote_name", "origin", match getString(am, "name") { Some(s) -> s, None -> "" });
+                    assertEq("remote_url", "https://example.com/repo.git", match getString(am, "url") { Some(s) -> s, None -> "" })
+                },
+            }
+        },
+    };
+
+    // 5. --help / -h and --version / -V (root and subcommand)
+    match parse(demo, ["--help"]) {
+        Ok(ShowHelp(h)) -> {
+            assertTrue("help_has_header", strContains(h, "myapp 0.1.0"));
+            assertTrue("help_has_usage", strContains(h, "Usage: myapp [OPTIONS] [COMMAND]"));
+            assertTrue("help_has_default", strContains(h, "[default: 8080]"));
+            assertTrue("help_has_subcmd", strContains(h, "build"));
+            assertTrue("help_has_version_opt", strContains(h, "-V, --version"))
+        },
+        _ -> { eprintLn("FAIL [help_long]: expected ShowHelp"); exit(1) },
+    };
+
+    match parse(demo, ["build", "-h"]) {
+        Ok(ShowHelp(h)) -> {
+            assertTrue("sub_help_path", strContains(h, "Usage: myapp build [OPTIONS] [TARGET]"));
+            assertTrue("sub_help_jobs", strContains(h, "[default: 4]"))
+        },
+        _ -> { eprintLn("FAIL [sub_help]: expected ShowHelp"); exit(1) },
+    };
+
+    match parse(demo, ["-V"]) {
+        Ok(ShowVersion(v)) -> assertEq("version_short", "myapp 0.1.0", v),
+        _ -> { eprintLn("FAIL [version_short]: expected ShowVersion"); exit(1) },
+    };
+
+    match parse(demo, ["--version"]) {
+        Ok(ShowVersion(v)) -> assertEq("version_long", "myapp 0.1.0", v),
+        _ -> { eprintLn("FAIL [version_long]: expected ShowVersion"); exit(1) },
+    };
+
+    // 6. Friendly error diagnostics & fuzzy spelling suggestions
+    // 6a. Unknown long flag with typo suggestion
+    match parse(demo, ["--verbos"]) {
+        Err(UnknownFlag { errFlag, errSuggestion, errUsage }) -> {
+            assertEq("typo_flag", "--verbos", errFlag);
+            assertEq("typo_suggest", "--verbose", match errSuggestion { Some(s) -> s, None -> "NONE" });
+            let msg = formatError(UnknownFlag { errFlag: errFlag, errSuggestion: errSuggestion, errUsage: errUsage });
+            assertTrue("typo_msg_tip", strContains(msg, "similar argument exists: '--verbose'"))
+        },
+        _ -> { eprintLn("FAIL [typo_long]: expected UnknownFlag"); exit(1) },
+    };
+
+    // 6b. Unknown short flag with case suggestion (-v vs -V, -r vs -R)
+    match parse(demo, ["-r"]) {
+        Err(UnknownFlag { errFlag, errSuggestion, errUsage: _ }) -> {
+            assertEq("short_typo_flag", "-r", errFlag);
+            assertEq("short_typo_suggest", "-R", match errSuggestion { Some(s) -> s, None -> "NONE" })
+        },
+        _ -> { eprintLn("FAIL [typo_short]: expected UnknownFlag"); exit(1) },
+    };
+
+    // 6c. Unknown subcommand with suggestion
+    match parse(demo, ["buld"]) {
+        Err(UnknownSubcommand { errSubcommand, errSuggestion, errUsage }) -> {
+            assertEq("sub_typo", "buld", errSubcommand);
+            assertEq("sub_suggest", "build", match errSuggestion { Some(s) -> s, None -> "NONE" });
+            let msg = formatError(UnknownSubcommand { errSubcommand: errSubcommand, errSuggestion: errSuggestion, errUsage: errUsage });
+            assertTrue("sub_msg_tip", strContains(msg, "similar subcommand exists: 'build'"))
+        },
+        _ -> { eprintLn("FAIL [typo_sub]: expected UnknownSubcommand"); exit(1) },
+    };
+
+    // 6d. Missing option value
+    match parse(demo, ["--port"]) {
+        Err(MissingOptionValue { errOption, errValueName, errUsage: _ }) -> {
+            assertEq("miss_opt", "--port", errOption);
+            assertEq("miss_val_name", "PORT", errValueName)
+        },
+        _ -> { eprintLn("FAIL [miss_opt_val]: expected MissingOptionValue"); exit(1) },
+    };
+
+    // 6e. Invalid Int / Bool / Float value
+    match parse(demo, ["--port", "not_a_number"]) {
+        Err(InvalidValue { errTarget, errRaw, errExpected, errDetail: _, errUsage: _ }) -> {
+            assertEq("bad_int_target", "--port", errTarget);
+            assertEq("bad_int_raw", "not_a_number", errRaw);
+            assertTrue("bad_int_kind", errExpected == ValInt)
+        },
+        _ -> { eprintLn("FAIL [bad_int]: expected InvalidValue"); exit(1) },
+    };
+
+    match parse(demo, ["--tls", "maybe"]) {
+        Err(InvalidValue { errTarget, errRaw, errExpected, errDetail: _, errUsage: _ }) -> {
+            assertEq("bad_bool_target", "--tls", errTarget);
+            assertEq("bad_bool_raw", "maybe", errRaw);
+            assertTrue("bad_bool_kind", errExpected == ValBool)
+        },
+        _ -> { eprintLn("FAIL [bad_bool]: expected InvalidValue"); exit(1) },
+    };
+
+    // 6f. Flag given inline value
+    match parse(demo, ["--verbose=true"]) {
+        Err(FlagTakesNoValue { errFlag, errUsage: _ }) -> assertEq("flag_val_err", "--verbose", errFlag),
+        _ -> { eprintLn("FAIL [flag_no_val]: expected FlagTakesNoValue"); exit(1) },
+    };
+
+    // 6g. Missing required option & required arg & required subcommand & unexpected arg
+    match parse(cpApp, ["src.txt"]) {
+        Err(MissingRequiredOption { errOption, errUsage: _ }) -> assertEq("req_opt", "--mode", errOption),
+        _ -> { eprintLn("FAIL [req_opt]: expected MissingRequiredOption"); exit(1) },
+    };
+
+    match parse(cpApp, ["-m", "0644"]) {
+        Err(MissingRequiredArg { errArg, errUsage: _ }) -> assertEq("req_arg", "src", errArg),
+        _ -> { eprintLn("FAIL [req_arg]: expected MissingRequiredArg"); exit(1) },
+    };
+
+    match parse(demo, ["remote"]) {
+        Err(MissingSubcommand { errUsage: _ }) -> (),
+        _ -> { eprintLn("FAIL [req_sub]: expected MissingSubcommand"); exit(1) },
+    };
+
+    match parse(demo, ["build", "t1", "t2"]) {
+        Err(UnexpectedArg { errArg, errUsage: _ }) -> assertEq("extra_arg", "t2", errArg),
+        _ -> { eprintLn("FAIL [extra_arg]: expected UnexpectedArg"); exit(1) },
+    };
+
+    // 7. Edge cases: stdin `-`, empty inline `--opt=`, last-wins non-multiple, `--` before `--help`,
+    //    custom usage, user override of `-h`/`-V`, multi-float/bool, raw accessors, no-suggestion typo
+    let edgeApp = withUsage(
+        withArg(
+            withOpt(
+                withOpt(
+                    withOpt(
+                        withFlag(app("edge"), flagShort(flag("human"), "h")),
+                        optShort(stringOpt("tag"), "t")
+                    ),
+                    optMultiple(floatOpt("weight"))
+                ),
+                optMultiple(boolOpt("flagb"))
+            ),
+            argMultiple(arg("files"))
+        ),
+        "edge [CUSTOM]"
+    );
+    // `-h` overridden by user flag `human`, while `--help` still works
+    let mEdge1 = mustParse("override_h", edgeApp, ["-h", "--tag=", "--tag=final", "--weight=1.25", "--weight", "2.5", "--flagb=1", "--flagb=off", "-", "--", "--help", "-V"]);
+    assertTrue("edge_human", getFlag(mEdge1, "human"));
+    assertEq("edge_tag_last_wins", "final", match getString(mEdge1, "tag") { Some(s) -> s, None -> "" });
+    assertEq("edge_raw", "final", match getRaw(mEdge1, "tag") { Some(s) -> s, None -> "" });
+    assertEq("edge_raw_all_w", "1.25|2.5", strJoin(getRawAll(mEdge1, "weight"), "|"));
+    assertEq("edge_floats", "1.25,2.5", strJoin(listMap(getFloats(mEdge1, "weight"), floatToStr), ","));
+    assertEq("edge_bools", "true,false", strJoin(listMap(getBools(mEdge1, "flagb"), boolToStr), ","));
+    assertEq("edge_files_stdin_and_dd", "-|--help|-V", strJoin(getStrings(mEdge1, "files"), "|"));
+
+    // Empty inline value `--tag=`
+    let mEmptyVal = mustParse("empty_inline_val", edgeApp, ["--tag="]);
+    assertEq("empty_tag", "", match getString(mEmptyVal, "tag") { Some(s) -> s, None -> "NONE" });
+
+    // Custom usage & no version in renderHelp
+    let edgeHelp = renderHelp(edgeApp);
+    assertTrue("edge_custom_usage", strContains(edgeHelp, "Usage: edge [CUSTOM]"));
+    assertTrue("edge_no_version_flag", !strContains(edgeHelp, "--version"));
+    assertTrue("edge_long_help_only", strContains(edgeHelp, "    --help"));
+    assertEq("edge_render_version_none", "edge", renderVersion(edgeApp));
+
+    // Distant unknown flag -> suggestion is None
+    match parse(demo, ["--zzzzzzzz"]) {
+        Err(UnknownFlag { errFlag, errSuggestion, errUsage: _ }) -> {
+            assertEq("far_typo_flag", "--zzzzzzzz", errFlag);
+            assertTrue("far_typo_none", match errSuggestion { None -> true, Some(_) -> false })
+        },
+        _ -> { eprintLn("FAIL [far_typo]: expected UnknownFlag"); exit(1) },
+    };
+
+    // Unknown flag inside short cluster (-azc)
+    match parse(demo, ["-azc"]) {
+        Err(UnknownFlag { errFlag, errSuggestion: _, errUsage: _ }) -> assertEq("cluster_bad_flag", "-z", errFlag),
+        _ -> { eprintLn("FAIL [cluster_bad]: expected UnknownFlag"); exit(1) },
+    };
+
+    // Invalid Float value
+    match parse(demo, ["--rate", "abc"]) {
+        Err(InvalidValue { errTarget, errRaw, errExpected, errDetail: _, errUsage: _ }) -> {
+            assertEq("bad_float_target", "--rate", errTarget);
+            assertEq("bad_float_raw", "abc", errRaw);
+            assertTrue("bad_float_kind", errExpected == ValFloat)
+        },
+        _ -> { eprintLn("FAIL [bad_float]: expected InvalidValue"); exit(1) },
+    };
+
+    // Subcommand help after parent flag
+    match parse(demo, ["-v", "build", "--help"]) {
+        Ok(ShowHelp(h)) -> assertTrue("sub_help_after_parent_flag", strContains(h, "Usage: myapp build")),
+        _ -> { eprintLn("FAIL [sub_help_after_parent_flag]: expected ShowHelp"); exit(1) },
+    };
+
+    // getSubcommand tuple accessor
+    match getSubcommand(mSub) {
+        Some((name, sm)) -> {
+            assertEq("get_sub_name", "build", name);
+            assertEq("get_sub_cmd", "build", matchCommand(sm))
+        },
+        None -> { eprintLn("FAIL [get_sub]: expected Some"); exit(1) },
+    };
+
+    printLn("cli.gsa: all tests passed!")
+}

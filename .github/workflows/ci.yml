@@ -1,0 +1,70 @@
+name: CI
+
+on:
+  push:
+    branches: [main]
+  pull_request:
+
+concurrency:
+  group: ci-${{ github.workflow }}-${{ github.ref }}
+  cancel-in-progress: ${{ github.ref != 'refs/heads/main' }}
+
+jobs:
+  test:
+    name: Test (${{ matrix.label }})
+    runs-on: ${{ matrix.os }}
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - label: linux-x86_64
+            os: ubuntu-24.04
+          - label: darwin-arm64
+            os: macos-15
+
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Install Clang & Wasm32 toolchain (Linux)
+        if: runner.os == 'Linux'
+        run: |
+          sudo rm -f /etc/apt/sources.list.d/microsoft*.list /etc/apt/sources.list.d/azure*.list
+          sudo apt-get update
+          sudo apt-get install -y clang lld xz-utils curl ca-certificates
+
+      - name: Install LLVM/Wasm32 toolchain (macOS)
+        if: runner.os == 'macOS'
+        env:
+          HOMEBREW_NO_AUTO_UPDATE: "1"
+          HOMEBREW_NO_INSTALL_CLEANUP: "1"
+        run: |
+          brew list llvm >/dev/null 2>&1 || brew install llvm
+          brew list lld >/dev/null 2>&1 || brew install lld
+          command -v xz >/dev/null 2>&1 || brew install xz
+
+      - name: Install Geisha v0.3.0 toolchain
+        run: |
+          mkdir -p "$HOME/.geisha"
+          curl -fsSL "https://github.com/geisha-lang/geisha.gsa/releases/download/v0.3.0/geisha-v0.3.0-${{ matrix.label }}.tar.gz" \
+            | tar -xzf - --strip-components=1 -C "$HOME/.geisha"
+          echo "$HOME/.geisha/bin" >> "$GITHUB_PATH"
+          if [ -d /opt/homebrew/opt/llvm/bin ]; then
+            echo "/opt/homebrew/opt/llvm/bin" >> "$GITHUB_PATH"
+          fi
+          if [ -d /opt/homebrew/opt/lld/bin ]; then
+            echo "/opt/homebrew/opt/lld/bin" >> "$GITHUB_PATH"
+          fi
+
+      - name: Typecheck, docs, unit tests, doctests & JS/Wasm32 smoke check
+        env:
+          MACOSX_DEPLOYMENT_TARGET: "14.0"
+        run: |
+          geisha check
+          geisha doc cli >/dev/null
+          geisha test
+          geisha test --doc
+          geisha --src-root src --target js -o /tmp/cli_spec.mjs tests/spec.gsa
+          node /tmp/cli_spec.mjs
+          geisha --src-root src --target wasm32 --opt z --strip -o /tmp/cli_spec.wasm tests/spec.gsa
+          test -s /tmp/cli_spec.wasm
