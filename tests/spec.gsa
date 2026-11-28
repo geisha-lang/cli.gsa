@@ -532,6 +532,13 @@ def main(): Void = {
     let alignApp = withFlag(withFlag(app("align"), flagHelp(flag("x"), "short")), flagHelp(flag("very-long-flag-name"), "long"));
     let alignHelp = renderHelp(alignApp);
     assertTrue("align_help_has_spaces", strContains(alignHelp, "--x                    short"));
+    match parse(demo, ["--zzzzzzzz"]) {
+        Err(UnknownFlag { errFlag, errSuggestion, errUsage: _ }) -> {
+            assertEq("distant_flag_name", "--zzzzzzzz", errFlag);
+            assertTrue("distant_flag_no_suggest", match errSuggestion { None -> true, Some(_) -> false })
+        },
+        _ -> { eprintLn("FAIL [distant_flag]: expected UnknownFlag"); exit(1) },
+    };
 
     printLn("cli.gsa: all tests passed!")
 }
