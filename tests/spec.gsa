@@ -514,5 +514,31 @@ def main(): Void = {
     assertTrue("norm_help_p", strContains(normHelp, "-p, --port"));
     assertTrue("norm_help_bare_no_dash", strContains(normHelp, "    --bare"));
 
+    // 13. Verified contract & boundary regressions
+    let doubleDashShortApp = withFlag(withFlag(app("ddshort"), flagShort(flag("empty"), "")), flagShort(flag("dd"), "--"));
+    let ddHelp = renderHelp(doubleDashShortApp);
+    assertTrue("dd_help_empty_short", strContains(ddHelp, "    --empty"));
+    assertTrue("dd_help_dd_short", strContains(ddHelp, "    --dd"));
+    let mClusterEq = mustParse("short_opt_inline_eq", normApp, ["-vp=9090"]);
+    assertTrue("cluster_eq_v", getFlag(mClusterEq, "verbose"));
+    assertEq("cluster_eq_p", "9090", match getInt(mClusterEq, "port") { Some(n) -> intToStr(n), None -> "" });
+    match parse(demo, ["--=abc"]) {
+        Err(UnknownFlag { errFlag, errSuggestion, errUsage: _ }) -> {
+            assertEq("long_eq_empty_name", "--=abc", errFlag);
+            assertTrue("long_eq_empty_no_suggest", match errSuggestion { None -> true, Some(_) -> false })
+        },
+        _ -> { eprintLn("FAIL [long_eq_empty]: expected UnknownFlag"); exit(1) },
+    };
+    let alignApp = withFlag(withFlag(app("align"), flagHelp(flag("x"), "short")), flagHelp(flag("very-long-flag-name"), "long"));
+    let alignHelp = renderHelp(alignApp);
+    assertTrue("align_help_has_spaces", strContains(alignHelp, "--x                    short"));
+    match parse(demo, ["--zzzzzzzz"]) {
+        Err(UnknownFlag { errFlag, errSuggestion, errUsage: _ }) -> {
+            assertEq("distant_flag_name", "--zzzzzzzz", errFlag);
+            assertTrue("distant_flag_no_suggest", match errSuggestion { None -> true, Some(_) -> false })
+        },
+        _ -> { eprintLn("FAIL [distant_flag]: expected UnknownFlag"); exit(1) },
+    };
+
     printLn("cli.gsa: all tests passed!")
 }
