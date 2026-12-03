@@ -1,6 +1,6 @@
-# cli.gsa (`geisha-lang/cli.gsa`)
+# cli.sdr (`sidra-lang/cli.sdr`)
 
-Pure-Geisha declarative command-line argument parser with zero external C dependencies. Portable across `native` (Linux / macOS / Windows), `wasm32`, and `js`.
+Pure-Sidra declarative command-line argument parser with zero external C dependencies. Portable across `native` (Linux / macOS / Windows), `wasm32`, and `js`.
 
 ## Features
 
@@ -13,16 +13,16 @@ Pure-Geisha declarative command-line argument parser with zero external C depend
 
 ## Installation
 
-Add `cli.gsa` to your `geisha.toml`:
+Add `cli.sdr` to your `sidra.toml`:
 
 ```toml
 [deps]
-cli = { git = "github.com/geisha-lang/cli.gsa", version = "0.1.0" }
+cli = { git = "github.com/sidra-lang/cli.sdr", version = "0.1.0" }
 ```
 
 ## Quick Start
 
-```geisha
+```sidra
 use cli.{
     app, command, withVersion, withAbout, withFlag, withOpt, withArg, withSubcommand,
     flag, flagShort, flagHelp,
@@ -75,12 +75,12 @@ def main(): Void = {
 - **Parsing & Rendering**: `parse`, `parseEnv`, `runOrExit`, `renderHelp`, `renderVersion`, `formatError`
 - **Accessors**: `matchCommand`, `getFlag`, `getFlagCount`, `getRaw`, `getRawAll`, `getString`, `getInt`, `getFloat`, `getBool`, `getStrings`, `getInts`, `getFloats`, `getBools`, `getSubcommand`, `subcommandName`, `subcommandMatches`
 
-Run `geisha doc cli` for complete signatures and doc comments.
+Run `sidra doc cli` for complete signatures and doc comments.
 
 ## Testing
 
 ```sh
-geisha check
-geisha test
-geisha test --doc
+sidra check
+sidra test
+sidra test --doc
 ```

@@ -540,5 +540,5 @@ def main(): Void = {
         _ -> { eprintLn("FAIL [distant_flag]: expected UnknownFlag"); exit(1) },
     };
 
-    printLn("cli.gsa: all tests passed!")
+    printLn("cli.sdr: all tests passed!")
 }

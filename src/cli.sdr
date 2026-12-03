@@ -1,11 +1,11 @@
-// Pure-Geisha declarative command-line argument parser (`cli`).
+// Pure-Sidra declarative command-line argument parser (`cli`).
 // Zero external C dependencies; portable across native, wasm32, and JS targets.
 
 use std.option.{Option, Some, None}
 use std.result.{Result, Ok, Err, isOk}
 use std.list.{listLen, listIsEmpty, listRev, listAppend}
 use std.vec.{Vec, vecNew, vecPush, vecLen, vecGetOr, vecToList}
-use std.map.{StrMap, strMapNew, strMapGet, strMapInsert}
+use std.map.{Map, mapNew, mapGet, mapInsert}
 use std.buf.{StringBuf, bufNew, bufPushByte, bufPushStr, bufPushLine, bufToString}
 use std.str.{intToStr, floatToStr, boolToStr, parseInt, parseFloat, strStartsWith, strIndexOfByte, strIsEmpty}
 use std.char.{isDigitByte}
@@ -182,7 +182,7 @@ pub verified def command(name: String): Command =
 
 /// Create a new top-level `App` specification with the given program name.
 ///
-/// ```geisha
+/// ```sidra
 /// use cli.{app, withVersion, withAbout, withFlag, flag, flagShort, parse, Parsed, getFlag}
 /// use std.result.{Ok}
 ///
@@ -1154,7 +1154,7 @@ verified def renderHelpWithPath(cmd: Command, cmdPath: String): String = {
 
 /// Render the formatted `--help` text for a command.
 ///
-/// ```geisha
+/// ```sidra
 /// use cli.{app, withVersion, withAbout, renderHelp}
 /// use std.str.{strContains}
 ///
@@ -1177,7 +1177,7 @@ pub verified def renderVersion(cmd: Command): String = match cmd.cmdVersion {
 
 /// Format a `CliError` into a human-readable diagnostic message with suggestions and usage hint.
 ///
-/// ```geisha
+/// ```sidra
 /// use cli.{app, withFlag, flag, parse, formatError}
 /// use std.result.{Err}
 /// use std.str.{strContains}
@@ -1298,17 +1298,17 @@ pub verified def formatError(err: CliError): String = {
 // Core Parser
 // ============================================================================
 
-verified def incrementFlag(flagCounts: StrMap Int, name: String): Void = {
-    let cur = match strMapGet(flagCounts, name) {
+verified def incrementFlag(flagCounts: Map String Int, name: String): Void = {
+    let cur = match mapGet(flagCounts, name) {
         Some(n) -> n,
         None -> 0,
     };
-    strMapInsert(flagCounts, name, cur + 1)
+    mapInsert(flagCounts, name, cur + 1)
 }
 
 verified def recordOptValue(
-    valMap: StrMap (List Value),
-    rawMap: StrMap (List String),
+    valMap: Map String (List Value),
+    rawMap: Map String (List String),
     spec: OptSpec,
     raw: String,
     usage: String
@@ -1323,13 +1323,13 @@ verified def recordOptValue(
         }),
         Ok(val) -> {
             if (spec.optMultiple) {
-                let prevVals = match strMapGet(valMap, spec.optName) { Some(xs) -> xs, None -> [] };
-                let prevRaws = match strMapGet(rawMap, spec.optName) { Some(xs) -> xs, None -> [] };
-                strMapInsert(valMap, spec.optName, listAppend(prevVals, [val]));
-                strMapInsert(rawMap, spec.optName, listAppend(prevRaws, [raw]))
+                let prevVals = match mapGet(valMap, spec.optName) { Some(xs) -> xs, None -> [] };
+                let prevRaws = match mapGet(rawMap, spec.optName) { Some(xs) -> xs, None -> [] };
+                mapInsert(valMap, spec.optName, listAppend(prevVals, [val]));
+                mapInsert(rawMap, spec.optName, listAppend(prevRaws, [raw]))
             } else {
-                strMapInsert(valMap, spec.optName, [val]);
-                strMapInsert(rawMap, spec.optName, [raw])
+                mapInsert(valMap, spec.optName, [val]);
+                mapInsert(rawMap, spec.optName, [raw])
             };
             Ok(())
         },
@@ -1361,20 +1361,20 @@ verified def sliceVecToList(v: Vec String, startIdx: Int): List String = {
     vecToList(out)
 }
 
-verified def freezeFlags(flags: List FlagSpec, m: StrMap Int): List (String, Int) = {
+verified def freezeFlags(flags: List FlagSpec, m: Map String Int): List (String, Int) = {
     let out = vecNew();
-    let seen: StrMap Bool = strMapNew();
+    let seen: Map String Bool = mapNew();
     let cur = cellNew(flags);
     while (!listIsEmpty(cellGet(cur))) {
         match cellGet(cur) {
             Nil -> (),
             Cons(f, rest) -> {
                 cellSet(cur, rest);
-                match strMapGet(seen, f.flagName) {
+                match mapGet(seen, f.flagName) {
                     Some(_) -> (),
                     None -> {
-                        strMapInsert(seen, f.flagName, true);
-                        match strMapGet(m, f.flagName) {
+                        mapInsert(seen, f.flagName, true);
+                        match mapGet(m, f.flagName) {
                             Some(n) if (n > 0) -> vecPush(out, (f.flagName, n)),
                             _ -> (),
                         }
@@ -1386,20 +1386,20 @@ verified def freezeFlags(flags: List FlagSpec, m: StrMap Int): List (String, Int
     vecToList(out)
 }
 
-verified def freezeEntries(opts: List OptSpec, args: List ArgSpec, m: StrMap (List a)): List (String, List a) = {
+verified def freezeEntries(opts: List OptSpec, args: List ArgSpec, m: Map String (List a)): List (String, List a) = {
     let out = vecNew();
-    let seen: StrMap Bool = strMapNew();
+    let seen: Map String Bool = mapNew();
     let oc = cellNew(opts);
     while (!listIsEmpty(cellGet(oc))) {
         match cellGet(oc) {
             Nil -> (),
             Cons(o, rest) -> {
                 cellSet(oc, rest);
-                match strMapGet(seen, o.optName) {
+                match mapGet(seen, o.optName) {
                     Some(_) -> (),
                     None -> {
-                        strMapInsert(seen, o.optName, true);
-                        match strMapGet(m, o.optName) {
+                        mapInsert(seen, o.optName, true);
+                        match mapGet(m, o.optName) {
                             Some(vs) -> vecPush(out, (o.optName, vs)),
                             None -> (),
                         }
@@ -1414,11 +1414,11 @@ verified def freezeEntries(opts: List OptSpec, args: List ArgSpec, m: StrMap (Li
             Nil -> (),
             Cons(a, rest) -> {
                 cellSet(ac, rest);
-                match strMapGet(seen, a.argName) {
+                match mapGet(seen, a.argName) {
                     Some(_) -> (),
                     None -> {
-                        strMapInsert(seen, a.argName, true);
-                        match strMapGet(m, a.argName) {
+                        mapInsert(seen, a.argName, true);
+                        match mapGet(m, a.argName) {
                             Some(vs) -> vecPush(out, (a.argName, vs)),
                             None -> (),
                         }
@@ -1437,9 +1437,9 @@ verified def parseShortCluster(
     toks: Vec String,
     nToks: Int,
     idx: Cell Int,
-    flagCounts: StrMap Int,
-    valMap: StrMap (List Value),
-    rawMap: StrMap (List String),
+    flagCounts: Map String Int,
+    valMap: Map String (List Value),
+    rawMap: Map String (List String),
     earlyOut: Cell (Option (Result ParseOutcome CliError)),
     tok: String,
     tLen: Int,
@@ -1510,9 +1510,9 @@ verified def parseWithPath(cmd: Command, argv: List String, cmdPath: String): Re
     let idx = cellNew(0);
     let afterDoubleDash = cellNew(false);
 
-    let flagCounts: StrMap Int = strMapNew();
-    let valMap: StrMap (List Value) = strMapNew();
-    let rawMap: StrMap (List String) = strMapNew();
+    let flagCounts: Map String Int = mapNew();
+    let valMap: Map String (List Value) = mapNew();
+    let rawMap: Map String (List String) = mapNew();
     let posVec: Vec String = vecNew();
     let subMatch: Cell (Option (String, Matches)) = cellNew(None);
     let earlyOut: Cell (Option (Result ParseOutcome CliError)) = cellNew(None);
@@ -1649,7 +1649,7 @@ verified def parseWithPath(cmd: Command, argv: List String, cmdPath: String): Re
                         Nil -> (),
                         Cons(o, rest) -> {
                             cellSet(oc, rest);
-                            match strMapGet(valMap, o.optName) {
+                            match mapGet(valMap, o.optName) {
                                 Some(_) -> (),
                                 None -> match o.optDefault {
                                     Some(defStr) -> match recordOptValue(valMap, rawMap, o, defStr, usage) {
@@ -1702,14 +1702,14 @@ verified def parseWithPath(cmd: Command, argv: List String, cmdPath: String): Re
                                                     })),
                                                 }
                                             };
-                                            strMapInsert(valMap, a.argName, vecToList(vs));
-                                            strMapInsert(rawMap, a.argName, vecToList(rs))
+                                            mapInsert(valMap, a.argName, vecToList(vs));
+                                            mapInsert(rawMap, a.argName, vecToList(rs))
                                         } else {
                                             match a.argDefault {
                                                 Some(defStr) -> match parseTypedValue(a.argKind, defStr) {
                                                     Ok(v) -> {
-                                                        strMapInsert(valMap, a.argName, [v]);
-                                                        strMapInsert(rawMap, a.argName, [defStr])
+                                                        mapInsert(valMap, a.argName, [v]);
+                                                        mapInsert(rawMap, a.argName, [defStr])
                                                     },
                                                     Err(detail) -> cellSet(posErr, Some(InvalidValue {
                                                         errTarget: "<" + toUpperAscii(a.argName) + ">",
@@ -1733,8 +1733,8 @@ verified def parseWithPath(cmd: Command, argv: List String, cmdPath: String): Re
                                             cellSet(pIdx, cellGet(pIdx) + 1);
                                             match parseTypedValue(a.argKind, raw) {
                                                 Ok(v) -> {
-                                                    strMapInsert(valMap, a.argName, [v]);
-                                                    strMapInsert(rawMap, a.argName, [raw])
+                                                    mapInsert(valMap, a.argName, [v]);
+                                                    mapInsert(rawMap, a.argName, [raw])
                                                 },
                                                 Err(detail) -> cellSet(posErr, Some(InvalidValue {
                                                     errTarget: "<" + toUpperAscii(a.argName) + ">",
@@ -1748,8 +1748,8 @@ verified def parseWithPath(cmd: Command, argv: List String, cmdPath: String): Re
                                             match a.argDefault {
                                                 Some(defStr) -> match parseTypedValue(a.argKind, defStr) {
                                                     Ok(v) -> {
-                                                        strMapInsert(valMap, a.argName, [v]);
-                                                        strMapInsert(rawMap, a.argName, [defStr])
+                                                        mapInsert(valMap, a.argName, [v]);
+                                                        mapInsert(rawMap, a.argName, [defStr])
                                                     },
                                                     Err(detail) -> cellSet(posErr, Some(InvalidValue {
                                                         errTarget: "<" + toUpperAscii(a.argName) + ">",
@@ -1799,7 +1799,7 @@ verified def parseWithPath(cmd: Command, argv: List String, cmdPath: String): Re
 
 /// Parse an explicit argument list `argv` (excluding `argv[0]`) against `cmd`.
 ///
-/// ```geisha
+/// ```sidra
 /// use cli.{app, withOpt, intOpt, optShort, optDefault, parse, Parsed, getInt}
 /// use std.result.{Ok}
 /// use std.option.{Some, None}

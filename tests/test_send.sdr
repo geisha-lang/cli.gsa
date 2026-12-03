@@ -37,5 +37,5 @@ def main(): Void = {
         exit(1)
     } else ();
 
-    printLn("cli.gsa: Send task test passed!")
+    printLn("cli.sdr: Send task test passed!")
 }
